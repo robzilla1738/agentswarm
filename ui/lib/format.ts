@@ -29,7 +29,8 @@ export function fmtTokens(n: number): string {
 }
 
 export function fmtMoney(n: number): string {
-  if (!n) return "$0.00";
+  if (n === 0) return "$0.00";
+  if (n < 0) return "-$" + Math.abs(n).toFixed(2);
   if (n < 0.01) return "<$0.01";
   if (n < 1) return "$" + n.toFixed(3);
   return "$" + n.toFixed(2);

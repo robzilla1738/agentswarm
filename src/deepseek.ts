@@ -171,7 +171,9 @@ export class CallGate {
 
   async acquire(priority: "high" | "normal", signal?: AbortSignal): Promise<void> {
     const wait = this.cooldownUntil - Date.now();
-    if (wait > 0) await sleep(wait);
+    if (wait > 0) {
+      try { await sleep(wait, signal); } catch { throw new CancelledError(); }
+    }
     if (signal?.aborted) throw new CancelledError();
     if (this.active < this.ceiling) {
       this.active++;

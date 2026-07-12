@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Bug fixes
+
+- ** negative amounts**: negative costs displayed "<$0.01" instead of a negative dollar value (e.g. -$5.00). Fixed in both the engine () and the UI (). The UI variant also fixed  (falsy NaN check) to  for correctness.
+- ** timeout dropped on fallback**: when  was unavailable, the fallback returned only the caller's signal — silently dropping the timeout entirely, potentially causing hung HTTP requests. Fixed with a manual -based merge that properly combines both signals.
+- **Modal/Vercel sandbox timer leak**: the timeout  in  and  was never cleared when the command completed before the timeout fired. The orphaned timer promise rejected later with no handler, causing unhandled promise rejections that could crash the process. Fixed by storing the timer handle and clearing it in a  block.
+- ** Newton refinement was counterproductive**: the simulation module's  used a Newton refinement step against  (Abramowitz-Stegun, ~1.5e-7 error), but Acklam's algorithm alone is already accurate to ~1.15e-9. The "correction" divided the CDF residual by the PDF (1/φ(z) = √(2π)·exp(z²/2)), amplifying the CDF error exponentially in the tails — making the result **worse**, not better. Removed the Newton step and re-exported the correct Acklam-only  from .
+- ** cooldown ignored abort signal**: the rate-limit cooldown sleep did not pass the abort signal, so cancelling a run during a cooldown window waited the full cooldown before responding. Fixed by passing the signal to  and converting the rejection to .
+- **Outdated hardcoded year in **: the query expansion used a hardcoded "2024 OR 2025" for recency-boosted variants — outdated for 2026. Fixed to dynamically use the current and previous year.
+- ** display**: the simulation block in  displayed "p50=NaN" when a scenario's outcome quantiles were undefined. Fixed to show "p50=?".
+- **Misleading  comment**: the comment claimed "lowercase-insensitive" but the function does not lowercase paths. Corrected to reflect the case-sensitive behavior (which is correct for Linux sandbox filesystems).
+
 ## 0.26.0
 
 Code mode stops building **blind**. It now **researches the real target before it scopes**, **renders and clicks the app it built** to catch the UI being off and dead buttons, and **shows you the plan first** in a conversational chat. Full feature doc: [`docs/code-mode.md`](docs/code-mode.md).

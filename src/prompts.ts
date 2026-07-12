@@ -583,7 +583,7 @@ export function simulationBlock(q: ForecastQuestion, result: SimulationResult, w
         ? `P(YES|scenario)=${pct(s.outcome.probability ?? 0.5)}`
         : q.kind === "mc"
           ? Object.entries(s.outcome.optionProbs ?? {}).sort((a, b) => b[1] - a[1])[0]?.[0] ?? "?"
-          : `p50=${round3(s.outcome.quantiles?.p50 ?? NaN)}`;
+          : `p50=${s.outcome.quantiles?.p50 !== undefined ? round3(s.outcome.quantiles.p50) : "?"}`;
     lines.push(`  - [${pct(s.frequency)}] ${s.description} → ${out}`);
   }
   lines.push("Driver sensitivity (tornado — share of outcome variance):");

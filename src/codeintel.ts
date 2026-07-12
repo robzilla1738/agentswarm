@@ -394,7 +394,7 @@ export async function buildRepoMap(exec: Exec, workdir: string, signal: AbortSig
 
 // ---------------------------------------------------------------- build plan
 
-/** Normalize a file path for collision checks (drop ./, collapse slashes, lowercase-insensitive on the path only). */
+/** Normalize a file path for collision checks (drop ./, collapse slashes). Case-sensitive — sandbox filesystems are Linux (case-sensitive), so two modules may own Foo.ts and foo.ts. */
 function normFile(f: string): string {
   return f.trim().replace(/^\.\//, "").replace(/\/+/g, "/");
 }

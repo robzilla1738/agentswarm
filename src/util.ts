@@ -66,7 +66,15 @@ export function withTimeout(
 export function mergeSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
   const t = AbortSignal.timeout(timeoutMs);
   if (!signal) return t;
-  return typeof AbortSignal.any === "function" ? AbortSignal.any([t, signal]) : signal;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([t, signal]);
+  // Fallback for runtimes without AbortSignal.any: manually merge so neither the
+  // timeout nor the caller's abort is silently dropped.
+  const ac = new AbortController();
+  const onAbort = () => ac.abort();
+  t.addEventListener("abort", onAbort, { once: true });
+  signal.addEventListener("abort", onAbort, { once: true });
+  if (t.aborted || signal.aborted) ac.abort();
+  return ac.signal;
 }
 
 // ---------- strings ----------
@@ -194,6 +202,7 @@ export function fmtTokens(n: number): string {
 
 export function fmtMoney(n: number): string {
   if (n === 0) return "$0.00";
+  if (n < 0) return "-$" + Math.abs(n).toFixed(2);
   if (n < 0.01) return "<$0.01";
   return "$" + n.toFixed(2);
 }

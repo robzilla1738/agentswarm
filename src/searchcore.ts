@@ -40,7 +40,8 @@ export function expandQueries(query: string, max = 6): string[] {
       out.push(`"${core}"`);
     }
     if (!/\b(19|20)\d{2}\b|year|date|when|time/.test(base.toLowerCase())) {
-      out.push(`${core} 2024 OR 2025`);
+      const yr = new Date().getUTCFullYear();
+      out.push(`${core} ${yr - 1} OR ${yr}`);
     }
   }
   const seen = new Set<string>();

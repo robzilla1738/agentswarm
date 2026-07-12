@@ -12,8 +12,12 @@ import {
   SimulationResult,
 } from "./types";
 import { QUANTILE_TAUS, clampProb, mulberry32 } from "./forecast";
-import { normCdf } from "./datatools";
+import { normCdf, normInv } from "./datatools";
 import { regIncBeta, betaQuantile } from "./numerics";
+
+// Re-export normInv so simulation.ts remains the natural import site for callers
+// (tests, forecast.ts) that already import from here.
+export { normInv };
 
 /**
  * Grounded scenario simulation: a pure, deterministic, seeded Monte Carlo over
@@ -37,38 +41,16 @@ import { regIncBeta, betaQuantile } from "./numerics";
 // ---------------------------------------------------------------- normal quantile
 
 /**
- * Standard-normal quantile Φ⁻¹ via Acklam's rational approximation, refined by
- * one Newton step against normCdf. The refinement is bounded by normCdf's own
- * precision (Abramowitz-Stegun, ~1.5e-7), so the practical error is ~5e-7, not
- * machine epsilon. normCdf already lives in datatools.ts; this is its missing
- * inverse. Not on the hot sampling path (the copula draws normals directly) but
- * exported as the natural companion primitive.
+ * Standard-normal quantile Φ⁻¹ via Acklam's rational approximation (|err| <
+ * 1.15e-9). Re-exported from datatools.ts so simulation.ts has the inverse of
+ * the normCdf it already imports, without duplicating the coefficients. The
+ * previous Newton-refinement step was removed: it divided the residual
+ * (normCdf(z) − p) by the PDF φ(z), but normCdf's own Abramowitz-Stegun
+ * approximation has ~1.5e-7 absolute error — far larger than Acklam's 1.15e-9
+ * — so the "correction" amplified the CDF error (1/φ(z) = √(2π)·exp(z²/2)
+ * grows rapidly in the tails) and made the result WORSE, not better.
  */
-export function normInv(p: number): number {
-  const pc = Math.max(1e-10, Math.min(1 - 1e-10, p));
-  const a = [-3.969683028665376e1, 2.209460984245205e2, -2.759285104469687e2, 1.38357751867269e2, -3.066479806614716e1, 2.506628277459239];
-  const b = [-5.447609879822406e1, 1.615858368580409e2, -1.556989798598866e2, 6.680131188771972e1, -1.328068155288572e1];
-  const c = [-7.784894002430293e-3, -3.223964580411365e-1, -2.400758277161838, -2.549732539343734, 4.374664141464968, 2.938163982698783];
-  const d = [7.784695709041462e-3, 3.224671290700398e-1, 2.445134137142996, 3.754408661907416];
-  const pLow = 0.02425;
-  const pHigh = 1 - pLow;
-  let z: number;
-  if (pc < pLow) {
-    const q = Math.sqrt(-2 * Math.log(pc));
-    z = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
-  } else if (pc <= pHigh) {
-    const q = pc - 0.5;
-    const r = q * q;
-    z = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1);
-  } else {
-    const q = Math.sqrt(-2 * Math.log(1 - pc));
-    z = -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
-  }
-  // One Halley/Newton refinement step.
-  const e = normCdf(z) - pc;
-  const u = e * Math.sqrt(2 * Math.PI) * Math.exp((z * z) / 2);
-  return z - u;
-}
+
 
 // ---------------------------------------------------------------- Student-t
 

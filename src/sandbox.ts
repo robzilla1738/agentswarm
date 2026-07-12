@@ -493,15 +493,20 @@ class ModalRuntime extends RemoteRuntime {
         stdout: "pipe",
         stderr: "pipe",
       });
-      const timer = new Promise<never>((_, rej) =>
-        setTimeout(() => rej(new Error(`timed out after ${opts.timeoutSec}s`)), opts.timeoutSec * 1000)
-      );
+      let timerHandle: ReturnType<typeof setTimeout>;
+      const timer = new Promise<never>((_, rej) => {
+        timerHandle = setTimeout(() => rej(new Error(`timed out after ${opts.timeoutSec}s`)), opts.timeoutSec * 1000);
+      });
       const result = (async () => {
         const [so, se] = await Promise.all([p.stdout.readText(), p.stderr.readText()]);
         const code = await p.wait();
         return { code, out: joinOut(so, se), timedOut: false };
       })();
-      return await Promise.race([result, timer]);
+      try {
+        return await Promise.race([result, timer]);
+      } finally {
+        clearTimeout(timerHandle!);
+      }
     } catch (e) {
       const timedOut = /timed out/i.test(errMsg(e));
       return { code: -1, out: errMsg(e), timedOut };
@@ -547,9 +552,10 @@ class VercelRuntime extends RemoteRuntime {
     if (!this.sb) throw new Error("vercel sandbox not started");
     const cwd = opts.cwd ?? this.workdir;
     try {
-      const timer = new Promise<never>((_, rej) =>
-        setTimeout(() => rej(new Error(`timed out after ${opts.timeoutSec}s`)), opts.timeoutSec * 1000)
-      );
+      let timerHandle: ReturnType<typeof setTimeout>;
+      const timer = new Promise<never>((_, rej) => {
+        timerHandle = setTimeout(() => rej(new Error(`timed out after ${opts.timeoutSec}s`)), opts.timeoutSec * 1000);
+      });
       const result = (async () => {
         const done = await this.sb.runCommand({
           cmd: "bash",
@@ -561,7 +567,11 @@ class VercelRuntime extends RemoteRuntime {
         ]);
         return { code: done.exitCode ?? 0, out: joinOut(so, se), timedOut: false };
       })();
-      return await Promise.race([result, timer]);
+      try {
+        return await Promise.race([result, timer]);
+      } finally {
+        clearTimeout(timerHandle!);
+      }
     } catch (e) {
       const timedOut = /timed out/i.test(errMsg(e));
       return { code: -1, out: errMsg(e), timedOut };
