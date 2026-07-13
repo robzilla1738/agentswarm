@@ -101,3 +101,43 @@ test("cross-run memory round-trips and renders a prompt block", () => {
   assert.ok(loadMemory(cwd).length <= 20, "memory is capped");
   fs.rmSync(home, { recursive: true, force: true });
 });
+
+// --- P2-9.3: Performance benchmarks ---
+
+test("scale: RunState reducer handles 500 tasks without excessive time", () => {
+  const s = new RunState();
+  const start = Date.now();
+  for (let i = 1; i <= 500; i++) {
+    s.apply({ seq: i, t: 1000 + i, type: "task.created", task: mkTask(i, 1, "pending") });
+  }
+  for (let i = 1; i <= 250; i++) {
+    s.apply({ seq: 500 + i, t: 2000 + i, type: "task.status", taskId: `T${i}`, status: "done" });
+  }
+  const elapsed = Date.now() - start;
+  assert.strictEqual(s.taskList().length, 500);
+  assert.ok(elapsed < 500, `500-task reduction took ${elapsed}ms (expected < 500ms)`);
+});
+
+test("scale: journal replay handles 10000 events", () => {
+  const { Journal, readEvents } = require("../../dist/journal.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-scale-j-"));
+  try {
+    const j = new Journal(dir);
+    for (let i = 0; i < 10000; i++) {
+      j.append("task.status", { taskId: `T${i}`, status: "done" });
+    }
+    j.flushSync();
+    const readStart = Date.now();
+    const events = readEvents(dir);
+    const readElapsed = Date.now() - readStart;
+    assert.ok(events.length >= 10000);
+    assert.ok(readElapsed < 2000, `readEvents(10k) took ${readElapsed}ms`);
+    const reduceStart = Date.now();
+    const s = new RunState();
+    for (const e of events) s.apply(e);
+    const reduceElapsed = Date.now() - reduceStart;
+    assert.ok(reduceElapsed < 1000, `reduction(10k) took ${reduceElapsed}ms`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

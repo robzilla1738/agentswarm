@@ -2,6 +2,7 @@ import { SwarmConfig } from "./config";
 import { PROVIDERS, ProviderInfo, mapEffort } from "./providers";
 import { ReasoningEffort, Usage } from "./types";
 import { errMsg, sleep } from "./util";
+import * as crypto from "crypto";
 
 // ---------- message / tool shapes (OpenAI-compatible) ----------
 
@@ -232,7 +233,14 @@ export class CallGate {
 const gates = new Map<string, CallGate>();
 
 export function gateFor(cfg: SwarmConfig): CallGate {
-  const key = cfg.baseUrl;
+  // Key by endpoint + a short hash of the API key so different keys on the same
+  // provider get independent concurrency ceilings and rate-limit backoff. A
+  // keyless provider (local models) uses a stable hash of the base URL so all
+  // calls to the same local server share one gate.
+  const keyHash = cfg.apiKey
+    ? crypto.createHash("sha256").update(cfg.apiKey).digest("hex").slice(0, 8)
+    : crypto.createHash("sha256").update(cfg.baseUrl).digest("hex").slice(0, 8);
+  const key = `${cfg.baseUrl}:${keyHash}`;
   // A provider's own cap (local servers serve ~one request at a time) bounds the
   // user's maxConcurrentCalls — whichever is lower wins, so a 16-wide swarm never
   // thrashes one local GPU, but a user who lowers maxConcurrentCalls is honored.
@@ -245,6 +253,38 @@ export function gateFor(cfg: SwarmConfig): CallGate {
   }
   g.configure(limit);
   return g;
+}
+
+/**
+ * Parse the Retry-After header (and provider-specific rate-limit headers) into
+ * milliseconds. Handles three formats per RFC 7231:
+ *  - seconds (e.g. "30") — the most common
+ *  - HTTP-date (e.g. "Wed, 21 Oct 2026 07:28:00 GMT") — some CDNs use this
+ *  - absent — check x-ratelimit-reset-requests / x-ratelimit-reset-tokens
+ *    (OpenAI's convention) as a fallback. Capped at 5 minutes so a
+ *    misconfigured server can't stall the swarm indefinitely.
+ */
+function parseRetryAfter(headers: Headers): number | undefined {
+  const raw = headers.get("retry-after");
+  if (raw) {
+    // Try numeric seconds first.
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs >= 0) return Math.min(secs * 1000, 300_000);
+    // Try HTTP-date.
+    const date = Date.parse(raw);
+    if (Number.isFinite(date)) {
+      const ms = date - Date.now();
+      if (ms > 0) return Math.min(ms, 300_000);
+    }
+  }
+  // OpenAI x-ratelimit-reset-* headers (seconds until reset, e.g. "1s", "200ms").
+  for (const h of ["x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"]) {
+    const v = headers.get(h);
+    if (!v) continue;
+    const ms = v.endsWith("ms") ? Number(v.slice(0, -2)) : Number(v.replace(/s$/, "")) * 1000;
+    if (Number.isFinite(ms) && ms > 0) return Math.min(ms, 300_000);
+  }
+  return undefined;
 }
 
 /**
@@ -276,6 +316,75 @@ export async function chat(cfg: SwarmConfig, o: ChatOpts): Promise<ChatResult> {
   throw lastErr;
 }
 
+
+/**
+ * Transform a JSON Schema to OpenAI Structured Outputs strict mode:
+ *  - `additionalProperties: false` on every object
+ *  - all properties listed in `required`
+ *  - originally-optional properties become nullable (type includes "null")
+ *
+ * Returns null when the schema uses features strict mode doesn't support
+ * ($ref, oneOf/anyOf/allOf, patternProperties, etc.) — the caller then omits
+ * `strict: true` for that tool. Recursive up to depth 5; deeper nesting bails.
+ */
+export function toStrictSchema(schema: Record<string, unknown>, depth = 0): Record<string, unknown> | null {
+  if (depth > 5 || typeof schema !== "object" || schema === null) return null;
+  // Bail on unsupported features.
+  if (schema.$ref || schema.oneOf || schema.anyOf || schema.allOf || schema.patternProperties) return null;
+
+  const out: Record<string, unknown> = {};
+  if (typeof schema.description === "string") out.description = schema.description;
+  if (Array.isArray(schema.enum)) out.enum = schema.enum;
+
+  // Object schema
+  if (schema.type === "object" || schema.properties) {
+    const props = schema.properties as Record<string, Record<string, unknown>> | undefined;
+    if (!props || typeof props !== "object") return null;
+    const required = new Set<string>((schema.required as string[]) ?? []);
+    const strictProps: Record<string, unknown> = {};
+    const strictRequired: string[] = [];
+    for (const [key, propSchema] of Object.entries(props)) {
+      if (typeof propSchema !== "object" || propSchema === null) return null;
+      const transformed = toStrictSchema(propSchema as Record<string, unknown>, depth + 1);
+      if (transformed === null) return null;
+      if (!required.has(key)) {
+        // Make optional properties nullable so the model can send null.
+        const t = transformed.type;
+        const types = Array.isArray(t) ? [...new Set([...t, "null"])] : t ? [t, "null"] : ["null"];
+        strictProps[key] = { ...transformed, type: types.length === 1 ? types[0] : types };
+      } else {
+        strictProps[key] = transformed;
+      }
+      strictRequired.push(key);
+    }
+    out.type = "object";
+    out.properties = strictProps;
+    out.required = strictRequired;
+    out.additionalProperties = false;
+    return out;
+  }
+
+  // Array schema
+  if (schema.type === "array" || schema.items) {
+    const items = schema.items as Record<string, unknown> | undefined;
+    if (!items || typeof items !== "object") return null;
+    const transformedItems = toStrictSchema(items, depth + 1);
+    if (transformedItems === null) return null;
+    out.type = "array";
+    out.items = transformedItems;
+    return out;
+  }
+
+  // Primitive type
+  if (typeof schema.type === "string") {
+    out.type = schema.type;
+    return out;
+  }
+
+  // Unknown structure — can't safely transform.
+  return null;
+}
+
 async function chatOnce(cfg: SwarmConfig, o: ChatOpts): Promise<ChatResult> {
   const provider = providerOf(cfg);
   if (!cfg.apiKey && provider.keyRequired) {
@@ -300,10 +409,22 @@ async function chatOnce(cfg: SwarmConfig, o: ChatOpts): Promise<ChatResult> {
   const effort = o.thinking ? mapEffort(o.reasoningEffort, provider) : undefined;
   if (effort) body.reasoning_effort = effort;
   if (o.tools?.length) {
-    body.tools = o.tools.map((t) => ({
-      type: "function",
-      function: { name: t.name, description: t.description, parameters: t.parameters },
-    }));
+    const useStrict = providerOf(cfg).strictToolCalls === true;
+    body.tools = o.tools.map((t) => {
+      const fn: Record<string, unknown> = {
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+      };
+      if (useStrict) {
+        const strict = toStrictSchema(t.parameters as Record<string, unknown>);
+        if (strict) {
+          fn.parameters = strict;
+          fn.strict = true;
+        }
+      }
+      return { type: "function", function: fn };
+    });
     if (
       o.toolChoice === "none" ||
       o.toolChoice === "auto" ||
@@ -330,6 +451,14 @@ async function chatOnce(cfg: SwarmConfig, o: ChatOpts): Promise<ChatResult> {
   }, 5000);
   const hardTimer = setTimeout(() => ac.abort(), cfg.requestTimeoutMs);
 
+  // Declare streaming accumulators outside the try so the catch block can
+  // check them for partial-content recovery on a mid-stream disconnect.
+  let content = "";
+  let reasoning = "";
+  let finishReason = "stop";
+  let usage: Usage = { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 };
+  const calls = new Map<number, { id: string; name: string; args: string }>();
+
   try {
     const base = cfg.baseUrl.replace(/\/+$/, "");
     const headers: Record<string, string> = { "content-type": "application/json" };
@@ -352,11 +481,6 @@ async function chatOnce(cfg: SwarmConfig, o: ChatOpts): Promise<ChatResult> {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
-    let content = "";
-    let reasoning = "";
-    let finishReason = "stop";
-    let usage: Usage = { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 };
-    const calls = new Map<number, { id: string; name: string; args: string }>();
 
     const handleLine = (line: string) => {
       const s = line.trim();
@@ -423,20 +547,49 @@ async function chatOnce(cfg: SwarmConfig, o: ChatOpts): Promise<ChatResult> {
       .filter((c) => c.function.name);
 
     if (!usage.promptTokens && !usage.completionTokens) {
-      // Usage chunk missing — estimate so budgets still move.
-      const inChars = o.messages.reduce((n, m) => n + (m.content?.length ?? 0), 0);
-      const outChars = content.length + reasoning.length;
+      // Usage chunk missing — estimate so budgets still move. 3.0 chars/token
+      // is a better middle ground than 3.5 (code-heavy prompts are ~2.5, prose
+      // ~4.0; the average across mixed agent traffic is closer to 3.0).
+      // Tool-call arguments and reasoning are code-like (denser), so they use
+      // a lower ratio. The estimate is conservative (overestimates slightly)
+      // so budgets trigger a touch early rather than a touch late.
+      const inChars = o.messages.reduce((n, m) => {
+        const base = m.content?.length ?? 0;
+        const toolArgs = m.tool_calls?.reduce((s, tc) => s + tc.function.arguments.length, 0) ?? 0;
+        return n + base + toolArgs;
+      }, 0);
+      const outChars = content.length;
+      const outThinkChars = reasoning.length;
       usage = {
-        promptTokens: Math.ceil(inChars / 3.5),
-        completionTokens: Math.ceil(outChars / 3.5),
+        promptTokens: Math.ceil(inChars / 3.0),
+        completionTokens: Math.ceil(outChars / 3.0) + Math.ceil(outThinkChars / 2.5),
         cacheHitTokens: 0,
-        cacheMissTokens: Math.ceil(inChars / 3.5),
+        cacheMissTokens: Math.ceil(inChars / 3.0),
       };
     }
 
     return { content, reasoning, toolCalls, finishReason, usage };
   } catch (e) {
     if (o.signal?.aborted) throw new CancelledError();
+    // Streaming error recovery: if the connection dropped mid-stream but we
+    // already accumulated prose content (and no tool calls — incomplete JSON
+    // is dangerous), return the partial result instead of failing. The agent
+    // loop's nudge logic can handle incomplete prose; a full retry would waste
+    // the tokens already received. Only applies when the response has content
+    // (not an empty stream) and no tool calls (which need complete JSON).
+    if (content && !calls.size && finishReason !== "stop") {
+      // Estimate usage for the partial content so budgets still move.
+      if (!usage.promptTokens && !usage.completionTokens) {
+        const inChars = o.messages.reduce((n, m) => n + (m.content?.length ?? 0), 0);
+        usage = {
+          promptTokens: Math.ceil(inChars / 3.0),
+          completionTokens: Math.ceil(content.length / 3.0),
+          cacheHitTokens: 0,
+          cacheMissTokens: Math.ceil(inChars / 3.0),
+        };
+      }
+      return { content, reasoning, toolCalls: [], finishReason: "length", usage };
+    }
     throw e;
   } finally {
     clearInterval(idleTimer);

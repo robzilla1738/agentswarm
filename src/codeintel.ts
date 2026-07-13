@@ -660,6 +660,20 @@ const STUB_RULES: { kind: string; re: RegExp }[] = [
   { kind: "placeholder", re: /\b(coming soon|placeholder for|stubbed out|not yet (implemented|wired|hooked)|fake (data|response|impl)|hard[\s-]?coded for now)\b/i },
   // alert-only handler standing in for real behavior
   { kind: "stub-alert", re: /=>\s*alert\s*\(/ },
+  // behavioral stubs: functions that return a hardcoded literal (not a computed
+  // value). Catches `return 42`, `return "success"`, `return true` in handler/
+  // service files where a real implementation should compute something. The
+  // bare-literal-return rule above only catches null/[]/{}/"" — this catches
+  // any literal that stands in for real logic. Scoped to handler files to
+  // avoid flagging legitimate constants in config/model files.
+  { kind: "hardcoded-return", re: /\breturn\s+(?:true|false|0|42|100|200|-1|"?(?:success|ok|done|error|fail|loading|complete|pending)"?)\s*;?\s*$/ },
+  // UI placeholder: a component that renders only static text with no props/logic
+  // (e.g. `<div>Coming soon</div>`, `<p>TBD</p>`). Matches "coming soon" already,
+  // but this also catches "TBD", "placeholder", "lorem ipsum", "WIP" in JSX/text.
+  { kind: "ui-placeholder", re: />\s*(TBD|WIP|placeholder|lorem ipsum|dummy content|sample text|your (content|data|text) (here|goes here))\s*<\//i },
+  // mock service: fetching from a hardcoded mock URL or returning hardcoded JSON.
+  // Catches `fetch('/api/mock')`, `return { data: [] }` in service/api files.
+  { kind: "mock-service", re: /fetch\s*\(\s*["'`][^"'`]*(?:mock|fake|dummy|test|stub)[^"'`]*["'`]/i },
 ];
 
 /**
@@ -850,10 +864,16 @@ export async function gitPrepare(
  * there was nothing to commit. Uses a fixed swarm identity (never the
  * operator's git config) and never resets or pushes.
  */
-export async function gitCommitGreen(exec: Exec, workdir: string, message: string, signal: AbortSignal): Promise<string | null> {
+export async function gitCommitGreen(exec: Exec, workdir: string, message: string, signal: AbortSignal, files?: string[]): Promise<string | null> {
   const run = (cmd: string) => exec(cmd, { cwd: workdir, timeoutSec: 60, signal });
   try {
-    const add = await run(`git ${GIT_ID} add -A`);
+    // Stage only the task's owned files when provided (precise per-task commits
+    // with a clean git log mapping commits to tasks). Fall back to `git add -A`
+    // for gate/ensemble commits that own the whole tree.
+    const addCmd = files?.length
+      ? `git ${GIT_ID} add ${files.map((f) => shArg(f)).join(" ")}`
+      : `git ${GIT_ID} add -A`;
+    const add = await run(addCmd);
     if (add.code !== 0) return null;
     const status = await run("git status --porcelain 2>/dev/null | head -1");
     if (!(status.out ?? "").trim()) return null; // nothing staged → no empty commit

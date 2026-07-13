@@ -319,9 +319,14 @@ export function readPid(id: string): number | null {
   try {
     const pid = Number(fs.readFileSync(pidPath(id), "utf8").trim());
     if (!pid) return null;
-    process.kill(pid, 0); // throws if not alive
+    process.kill(pid, 0); // signal 0: checks liveness without actually signaling
     return pid;
-  } catch {
+  } catch (e: any) {
+    // process.kill(pid, 0) throws ESRCH when the process doesn't exist (dead)
+    // and EPERM when it exists but is owned by another user. EPERM means the
+    // process IS alive — returning null would mark a running engine as dead
+    // and allow a duplicate launch.
+    if (e?.code === "EPERM") return Number(fs.readFileSync(pidPath(id), "utf8").trim()) || null;
     return null;
   }
 }

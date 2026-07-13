@@ -5,10 +5,14 @@ import * as path from "path";
 
 let ridCounter = 0;
 export function rid(prefix: string): string {
-  ridCounter = (ridCounter + 1) % 1296;
+  // 36^3 = 46656 counter space — the timestamp (Date.now in base36) changes
+  // every ~1ms, so this allows ~46K ids per ms before a counter collision,
+  // vs the old 36^2 = 1296. In a burst (e.g. 100 agents generating tool call
+  // ids in the same ms) this eliminates the collision window entirely.
+  ridCounter = (ridCounter + 1) % 46656;
   const t = Date.now().toString(36);
-  const r = Math.floor(Math.random() * 1296).toString(36).padStart(2, "0");
-  const c = ridCounter.toString(36).padStart(2, "0");
+  const r = Math.floor(Math.random() * 46656).toString(36).padStart(3, "0");
+  const c = ridCounter.toString(36).padStart(3, "0");
   return `${prefix}_${t}${r}${c}`;
 }
 
@@ -189,6 +193,51 @@ export function parseJsonLoose<T = unknown>(raw: string): T | undefined {
   const end = startsArray ? raw.lastIndexOf("]") : raw.lastIndexOf("}");
   if (start < 0 || end <= start) return undefined;
   return safeJson<T>(raw.slice(start, end + 1));
+}
+
+/**
+ * Simple LRU cache: a Map with a max-size eviction policy. On access (get),
+ * entries are moved to the end (most-recently-used). When the cache exceeds
+ * maxSize, the oldest entry (least-recently-used) is evicted. Used for the
+ * run-scoped web cache so a 200-task research run doesn't accumulate thousands
+ * of fetched pages in memory.
+ */
+export class LruCache<K, V> {
+  private map = new Map<K, V>();
+  private readonly max: number;
+
+  constructor(maxSize = 500) {
+    this.max = Math.max(1, maxSize);
+  }
+
+  get(key: K): V | undefined {
+    const v = this.map.get(key);
+    if (v !== undefined) {
+      // Move to end (most-recently-used).
+      this.map.delete(key);
+      this.map.set(key, v);
+    }
+    return v;
+  }
+
+  set(key: K, value: V): void {
+    if (this.map.has(key)) this.map.delete(key);
+    this.map.set(key, value);
+    // Evict oldest entries while over capacity.
+    while (this.map.size > this.max) {
+      const oldest = this.map.keys().next().value;
+      if (oldest === undefined) break;
+      this.map.delete(oldest);
+    }
+  }
+
+  delete(key: K): boolean {
+    return this.map.delete(key);
+  }
+
+  get size(): number {
+    return this.map.size;
+  }
 }
 
 // ---------- formatting ----------

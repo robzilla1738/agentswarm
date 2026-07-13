@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
-import { SECRET_ENV_KEYS, SwarmConfig } from "./config";
+import { scrubSecretEnv, SwarmConfig } from "./config";
 import { SandboxRuntimeKind } from "./types";
 import { ensureDir, errMsg } from "./util";
 
@@ -206,8 +206,9 @@ class HostRuntime implements SandboxRuntime {
   }
 
   exec(command: string, opts: ExecOpts): Promise<ExecResult> {
-    const env = { ...process.env };
-    for (const k of SECRET_ENV_KEYS) delete env[k];
+    // Scrub all secret env vars (engine-known + pattern-matched + operator-listed)
+    // so a `curl` or `env` command can't exfiltrate the operator's credentials.
+    const env = scrubSecretEnv(process.env);
     return spawnCollect(command, [], {
       shell: "/bin/bash",
       cwd: opts.cwd ?? this.workdir,

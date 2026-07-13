@@ -829,6 +829,8 @@ export interface TaskSpec {
   files?: string[];
   /** Code mode: run this hard task as a best-of-N ensemble of N isolated attempts. */
   ensemble?: number;
+  /** Max retry attempts for this task (default: cfg.verifyMaxAttempts; max: 5). Critical tasks (integration, gate) can override higher; cheap scouts lower. */
+  maxAttempts?: number;
 }
 
 export interface Task {
@@ -875,6 +877,12 @@ export interface Task {
   startedAt?: number;
   endedAt?: number;
   agentIds: string[];
+  /** Cumulative token usage across all agents for this task (workers + verifier + ensemble). */
+  usage?: Usage;
+  /** Per-task max retry attempts (overrides cfg.verifyMaxAttempts; clamped to [1, 5]). */
+  maxAttempts?: number;
+  /** Estimated token cost based on the average of settled tasks of the same role. */
+  costEstimate?: number;
 }
 
 export interface Usage {
@@ -964,10 +972,91 @@ export interface RunSummary {
  *  code.design.spec { hasReference, source: "spec"|"knowledge"|"image", screens, tokensPath } — design-reference ingestion (code mode)
  *  code.visual     { clean?, findings?, deadControls?, round?, skipped?, screenshots? } — render/visual/functional parity pass (code mode)
  */
+/**
+ * Every event type the journal can carry. Typed as a string literal union so
+ * typos in event type names are caught at compile time (the most common journal
+ * bug — an event with a misspelled type is silently dropped by the reducer).
+ */
+export type SwarmEventType =
+  | "run.created" | "run.status" | "run.resumed" | "run.final" | "run.snapshot"
+  | "task.created" | "task.status" | "task.report" | "task.checkpoint"
+  | "agent.spawned" | "agent.delta" | "agent.done"
+  | "tool.call" | "tool.result"
+  | "plan.updated" | "phase.set" | "note.added"
+  | "conductor.say" | "conductor.reasoning" | "conductor.action"
+  | "operator.note" | "operator.note.consumed"
+  | "usage" | "limiter.state" | "log"
+  | "verify.result"
+  | "team.created" | "team.report"
+  | "forecast.plan" | "forecast.config" | "forecast.question"
+  | "forecast.submitted" | "forecast.aggregated" | "forecast.simulated"
+  | "code.plan" | "code.plan.proposed" | "code.checkpoint" | "code.criteria"
+  | "code.research" | "code.research.critique" | "code.design"
+  | "code.design.candidates" | "code.design.spec" | "code.map"
+  | "code.spec" | "code.gate" | "code.review" | "code.ensemble"
+  | "code.completeness" | "code.narrate" | "code.commit" | "code.visual";
+
+/**
+ * Payload type map: maps each event type to its expected payload shape. Used
+ * by JournalLike.append for compile-time payload checking. Events not in this
+ * map (or with extra fields from older journal entries) fall back to
+ * Record<string, unknown> for backward compatibility.
+ */
+export interface SwarmEventPayloads {
+  "task.created": { task: Task };
+  "task.status": { taskId: string; status: TaskStatus; attempt?: number; reason?: string };
+  "task.report": { taskId: string; status: "done" | "blocked"; report: string; artifacts?: string[]; keyFacts?: string[]; openQuestions?: string[]; filesTouched?: string[]; sources?: SourceRef[] };
+  "task.checkpoint": { taskId: string; agentId: string; attempt: number; summary: string };
+  "agent.spawned": { agentId: string; taskId: string; role: string; model: string; purpose: string };
+  "agent.delta": { agentId: string; taskId: string; channel: "text" | "think"; text: string };
+  "agent.done": { agentId: string; taskId: string; steps: number; timedOut?: boolean };
+  "tool.call": { agentId: string; taskId: string; callId: string; name: string; args: unknown };
+  "tool.result": { agentId: string; taskId: string; callId: string; name: string; ok: boolean; summary: string; urls?: string[] };
+  "plan.updated": { excerpt: string; teamScoped?: boolean };
+  "phase.set": { name: string; goal?: string; exit_criteria?: string };
+  "note.added": { taskId?: string; agentId?: string; key?: string; kind?: string; url?: string; text: string; teamId?: string };
+  "conductor.say": { text: string };
+  "conductor.reasoning": { text: string };
+  "conductor.action": { kind: string };
+  "operator.note": { text: string };
+  "operator.note.consumed": Record<string, never>;
+  "usage": { model: string; usage: Usage; cost?: number };
+  "limiter.state": { ceiling: number; active: number; queued: number };
+  "log": { level: "info" | "warn" | "error"; msg: string; agentId?: string; taskId?: string };
+  "verify.result": { taskId: string; pass: boolean; feedback: string; mechanical?: boolean; issues?: unknown[] };
+  "team.created": { taskId: string; maxWorkers: number; budgetTokens: number; requestedWorkers?: number; requestedBudget?: number };
+  "team.report": { taskId: string; report: string; artifacts: string[] };
+  "run.status": { status: RunStatus; reason?: string };
+  "run.final": { summary: string; reportPath: string; htmlPath?: string; jsonPath?: string; reason: string; status: "done" | "failed" | "cancelled" };
+  "run.snapshot": { n: number; artifact: string; summary: string };
+  "run.created": { meta: RunMeta };
+  "run.resumed": { resets: string[] };
+  "forecast.plan": { questions?: ForecastQuestion[]; brief?: string; domain?: string };
+  "forecast.aggregated": { questionId: string; question: ForecastQuestion; aggregate: AggregateForecast; panel: unknown[]; ledgerId?: string };
+  "forecast.simulated": { questionId?: string; aggregate?: AggregateForecast; simulated?: boolean };
+  "forecast.submitted": { taskId: string; agentId: string; forecast: Forecast };
+  "code.plan": { profile: RepoProfile; commit: boolean; branch: string | null; baseline?: string };
+  "code.checkpoint": { sha: string; taskId?: string; message: string };
+  "code.criteria": { items: AcceptanceItem[] };
+  "code.research": { spec?: ProductSpec; skipped?: string; productName?: string };
+  "code.design": { plan: BuildPlan };
+  "code.gate": { green: boolean; skipped?: boolean; summary: string; durationMs?: number; checks?: unknown[]; clean?: boolean };
+  "code.ensemble": { taskId: string; n: number; winner: number; merged: boolean; scores: unknown[] };
+  "code.visual": { clean: boolean; findings: string[]; deadControls: string[]; round: number; screenshots: string[]; skipped?: string };
+}
+
+/**
+ * A journal event. The `type` field is a string literal union so typos are
+ * caught at compile time. Payload fields are loosely typed (`[k: string]: unknown`)
+ * for backward compatibility with older journal entries that may carry extra
+ * or missing fields. The SwarmEventPayloads map provides typed payload shapes
+ * for the append() call site.
+ */
 export interface SwarmEvent {
   seq: number;
   t: number;
-  type: string;
+  type: SwarmEventType;
+  teamId?: string;
   [k: string]: unknown;
 }
 

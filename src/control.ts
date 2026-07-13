@@ -9,7 +9,7 @@ import { safeJson } from "./util";
  */
 export interface ControlMsg {
   t: number;
-  kind: "note" | "cancel" | "approve";
+  kind: "note" | "cancel" | "approve" | "pause" | "resume";
   text?: string;
 }
 

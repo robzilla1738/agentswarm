@@ -23,6 +23,14 @@ export interface SwarmConfig {
   /** Tiered models for spawn specs (model:"cheap"/"strong"); "" = use `model`. */
   cheapModel: string;
   strongModel: string;
+  /**
+   * Per-role model overrides: map a role name (researcher, coder, analyst,
+   * writer, reviewer, forecaster, generalist) to a specific model id. Checked
+   * BEFORE the tier-based resolution so a role override wins even when the
+   * conductor also set a tier. Empty/absent = fall through to tier/default.
+   * Example: { "coder": "anthropic/claude-sonnet-4.6", "researcher": "deepseek-v4-flash" }
+   */
+  modelForRole?: Record<string, string>;
   maxWorkers: number;
   maxStepsPerTask: number;
   maxTasks: number;
@@ -190,6 +198,13 @@ export interface SwarmConfig {
   idleTimeoutMs: number;
   /** Wall-clock cap per worker attempt; a hung shell or stalled page fetch fails the attempt cleanly and the task retries. */
   taskTimeoutMs: number;
+  /**
+   * Cost-based approval gate: if the estimated cost of the first wave's tasks
+   * exceeds this threshold (in USD), the run pauses for operator approval
+   * before proceeding. 0 = off (always proceed autonomously). Set to e.g. 1.0
+   * to require approval before spending more than $1 on the first wave.
+   */
+  costApprovalThreshold: number;
   /** Per-agent context size (est. tokens) that triggers compaction. */
   contextTokenLimit: number;
   maxToolResultChars: number;
@@ -313,6 +328,7 @@ export const DEFAULTS: SwarmConfig = {
   requestTimeoutMs: 900_000,
   idleTimeoutMs: 180_000,
   taskTimeoutMs: 1_200_000,
+  costApprovalThreshold: 0,
   contextTokenLimit: 120_000,
   maxToolResultChars: 50_000,
   hubPort: 7777,
@@ -356,6 +372,50 @@ export const SECRET_ENV_KEYS: string[] = [
     "VERCEL_SANDBOX_TOKEN",
   ]),
 ];
+
+/**
+ * Pattern that catches env vars whose names follow common secret-naming
+ * conventions. Applied in addition to the explicit SECRET_ENV_KEYS list so
+ * operator-set credentials the engine doesn't know about (e.g.
+ * STRIPE_SECRET_KEY, AWS_SECRET_ACCESS_KEY, GITHUB_TOKEN, PG_PASSWORD) are
+ * scrubbed from agent shell commands on the host runtime.
+ *
+ * Matches at `_` or string boundaries so KEYBOARD_LAYOUT and KEYSTORE_PATH
+ * don't trigger while API_KEY and SECRET_KEY do.
+ */
+export const SECRET_ENV_PATTERN = /(?:^|_)(KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|CREDENTIAL|PRIVATE|AUTH|COOKIE)(?:_|$)/i;
+
+/**
+ * Additional env vars to scrub, set by the operator via the
+ * AGENTSWARM_SCRUB_ENV env var (comma-separated). For credentials whose names
+ * don't match the pattern (e.g. DATABASE_URL, CONNECTION_STRING).
+ */
+export const EXTRA_SCRUB_ENV = (() => {
+  const raw = process.env.AGENTSWARM_SCRUB_ENV ?? "";
+  return raw.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+})();
+
+/**
+ * Remove secret env vars from a copy of the environment before spawning agent
+ * shell commands on the host. Scrubs:
+ *  - Every var in SECRET_ENV_KEYS (engine-known credentials)
+ *  - Every var whose name matches SECRET_ENV_PATTERN (common secret naming)
+ *  - Every var the operator listed in AGENTSWARM_SCRUB_ENV
+ *
+ * The agent runs with the operator's permissions; without this, a `curl` or
+ * `env` command exfiltrates every credential in the host environment.
+ */
+export function scrubSecretEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) {
+    const upper = k.toUpperCase();
+    if (SECRET_ENV_KEYS.includes(upper)) continue;
+    if (SECRET_ENV_PATTERN.test(upper)) continue;
+    if (EXTRA_SCRUB_ENV.includes(upper)) continue;
+    out[k] = v;
+  }
+  return out;
+}
 
 export function home(): string {
   return process.env.AGENTSWARM_HOME || path.join(os.homedir(), ".agentswarm");
@@ -474,6 +534,19 @@ export function saveConfig(patch: Partial<SwarmConfig> & { providers?: Partial<R
   } catch {
     /* best effort */
   }
+  // Warn the operator when a key is written to the plaintext config file:
+  // backups, sync tools, or shared filesystems expose it. Env vars
+  // (DEEPSEEK_API_KEY, etc.) are the keyless-on-disk alternative and already
+  // work — they override the config at load time without writing to disk.
+  if (patch.providers || patch.apiKey !== undefined) {
+    const hasKey = Object.values(next.providers ?? {}).some((p) => p?.apiKey);
+    if (hasKey) {
+      process.stderr.write(
+        "agentswarm: API key saved to " + configPath() + " (mode 0600). " +
+        "For a keyless-on-disk setup, unset it here and export DEEPSEEK_API_KEY (or your provider's env var) instead.\n"
+      );
+    }
+  }
   return loadConfig();
 }
 
@@ -502,6 +575,7 @@ export const SETTABLE_KEYS: (keyof SwarmConfig)[] = [
   "conductorModel",
   "cheapModel",
   "strongModel",
+  "modelForRole",
   "maxWorkers",
   "maxStepsPerTask",
   "maxTasks",
@@ -565,6 +639,7 @@ export const SETTABLE_KEYS: (keyof SwarmConfig)[] = [
   "vercelProjectId",
   "maxConcurrentCalls",
   "taskTimeoutMs",
+  "costApprovalThreshold",
   "contextTokenLimit",
   "hubPort",
   "uiPort",
@@ -579,6 +654,7 @@ const NUM_RANGES: Partial<Record<keyof SwarmConfig, [number, number]>> = {
   verifyMaxAttempts: [1, 5],
   maxTokensPerRun: [50_000, 2_000_000_000],
   taskTimeoutMs: [60_000, 86_400_000],
+  costApprovalThreshold: [0, 1_000],
   contextTokenLimit: [8_000, 900_000],
   maxToolResultChars: [4_000, 500_000],
   forecastPanelSize: [3, 11],

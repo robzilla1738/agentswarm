@@ -1,10 +1,14 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as net from "net";
-import { AgentOutcome, estimateMessages, runAgent } from "./agent";
+import { AgentOutcome, estimateMessages, pruneOrphanedToolMessages, runAgent } from "./agent";
+import { CircuitBreaker } from "./breaker";
+import { Blackboard, SwarmNote } from "./blackboard";
+import { ChatClient, ExecutorDeps } from "./interfaces";
+import { Scheduler } from "./scheduler";
 import { SwarmConfig, contextLimitFor, resolveVisionModel, runDir } from "./config";
 import { ControlReader } from "./control";
-import { ChatMsg, ChatResult, chat, gateFor, isFatalAuthError, validateAuth } from "./deepseek";
+import { ChatMsg, ChatResult, ToolSchema, chat, gateFor, isFatalAuthError, validateAuth } from "./deepseek";
 import { JournalLike, TeamJournal } from "./journal";
 import {
   CONDUCTOR_READ_REPORT_TOOL,
@@ -132,11 +136,13 @@ import { browserAvailable, HeadlessBrowser, DeadControl } from "./browser";
 import { appendRepoFacts, loadRepoFacts, manifestHash, mergeConfirmedCommands, repoKey } from "./codeledger";
 import { webSearch, fetchUrl, SearchHit } from "./webtools";
 import { crawlSite, resolveCrawlBackend } from "./crawltools";
-import { AcceptanceItem, AggregateForecast, BuildModule, BuildPlan, BuildPlanCandidate, CodeCommands, CodeDepth, CodeGateResult, DomainId, FittedParams, Forecast, ForecastQuestion, MarketAnchor, ProductSpec, RepoMap, RepoProfile, RunMeta, RunStatus, SimDriver, SourceRef, Task, TaskSpec, Usage, usageCost } from "./types";
-import { canonicalArtifactRel, clip, ensureDir, errMsg, normalizeWorkdirRel, oneLine, parseJsonLoose, rid, sleep, truncateMiddle, validateArtifactFormat, withTimeout } from "./util";
+import { AcceptanceItem, AggregateForecast, BuildModule, BuildPlan, BuildPlanCandidate, CodeCommands, CodeDepth, CodeGateResult, DomainId, FittedParams, Forecast, ForecastQuestion, MarketAnchor, ProductSpec, RepoMap, RepoProfile, RunMeta, RunStatus, SimDriver, SourceRef, Task, TaskSpec, Usage, ZERO_USAGE, addUsage, usageCost } from "./types";
+import { canonicalArtifactRel, clip, ensureDir, errMsg, normalizeWorkdirRel, oneLine, parseJsonLoose, rid, sleep, truncateMiddle, validateArtifactFormat, withTimeout , LruCache } from "./util";
 
 
 export interface ExecutorOptions {
+  /** DI: optional overrides for testing (mock LLM client, mock git ops). */
+  deps?: ExecutorDeps;
   /** "team": this executor orchestrates a sub-swarm for one parent task — no
    *  run lifecycle events, no sandbox boot, no synthesis; finish produces a
    *  consolidated report instead. */
@@ -158,14 +164,7 @@ export interface ExecutorOptions {
  * A blackboard note. Root and team tasks share one T1..Tn id namespace, so
  * claim bookkeeping must key on (teamId, taskId), not taskId alone.
  */
-export interface SwarmNote {
-  taskId?: string;
-  teamId?: string;
-  key?: string;
-  kind?: string;
-  text: string;
-  url?: string;
-}
+export type { SwarmNote } from "./blackboard";
 
 /**
  * Tokens held back from the schedulable budget so synthesis always has
@@ -204,10 +203,10 @@ export class Executor {
   private taskCounter = 0;
   private inflight = new Map<string, Promise<void>>();
   private settledSinceUpdate: string[] = [];
-  private notes: SwarmNote[] = [];
+  private blackboard!: Blackboard;
   private phase: { name: string; goal?: string; exitCriteria?: string } | null = null;
   /** Run-scoped fetch/search cache — wide swarms hit the same pages and queries constantly. */
-  private webCache = new Map<string, Promise<string>>();
+  private webCache = new LruCache<string, Promise<string>>(500);
 
   private conductorMessages: ChatMsg[] = [];
   private spentTokens = 0;
@@ -218,7 +217,11 @@ export class Executor {
   private fatal: string | null = null;
   /** "error" = the turn ended in a call failure, not a decision. */
   private lastConductorAction: "spawn" | "wait" | "finish" | "none" | "error" = "none";
-  private conductorFailures = 0;
+  private conductorBreaker = new CircuitBreaker();
+  private lastConductorTurnMs = 2000;
+  private scheduler!: Scheduler;
+  /** Injected LLM client (defaults to the real chat() from deepseek.ts). */
+  private chatClient: ChatClient = chat; // rolling default; updated after each turn
   private resumed = false;
 
   /**
@@ -280,6 +283,7 @@ export class Executor {
   private buildPlanSeeded = false;
   /** Code mode: set by an operator "approve" control message while awaiting plan approval (drainControl owns the read). */
   private planApproved = false;
+  private paused = false;
   /** Code mode: manifest hash from the PRISTINE recon profile — the stable ledger key; load + persist must use the same value so the ledger converges. */
   private codeManifestHash?: string;
   /** Code mode: diff-review critic bookkeeping. */
@@ -288,6 +292,9 @@ export class Executor {
   private lastGateGreen = false;
   /** Code mode: whether the engine seeded the TDD spec-author task already (resume-idempotent). */
   private specAuthored = false;
+
+  /** Access the raw notes array (shared with team children). */
+  private get notes(): SwarmNote[] { return this.blackboard.notes; }
 
   /** The primary (first) sub-forecast — back-compat for readers that only need one. */
   private get question(): ForecastQuestion | null {
@@ -315,7 +322,7 @@ export class Executor {
     this.mode = opts.mode ?? "root";
     this.teamId = opts.teamId;
     this.opts = opts;
-    if (opts.sharedNotes) this.notes = opts.sharedNotes;
+    this.blackboard = new Blackboard(opts.sharedNotes ?? [], this.journal, this.teamId);
     ensureDir(path.join(this.runDirPath, "artifacts"));
     if (opts.sandbox) {
       this.sandbox = opts.sandbox;
@@ -329,6 +336,18 @@ export class Executor {
       if (opts.parentSignal.aborted) this.ac.abort();
       else opts.parentSignal.addEventListener("abort", () => this.ac.abort(), { once: true });
     }
+    // Initialize the scheduler with callbacks into the executor's state.
+    if (opts.deps?.chatClient) this.chatClient = opts.deps.chatClient;
+    this.scheduler = new Scheduler({
+      tasks: this.tasks,
+      taskOrder: this.taskOrder,
+      inflight: this.inflight,
+      journal: this.journal,
+      maxWorkers: () => this.meta.options.maxWorkers,
+      degradedWorkers: () => this.degradedWorkers,
+      isFinishing: () => this.finishing,
+      runTaskPipeline: (task) => this.runTaskPipeline(task),
+    });
   }
 
   cancel(): void {
@@ -363,7 +382,7 @@ export class Executor {
     const settled = new Set(
       state.taskList().filter((t) => ["done", "failed", "blocked"].includes(t.status) && !reset.has(t.id)).map((t) => t.id)
     );
-    this.notes = state.notes
+    this.blackboard.notes = state.notes
       .map((n) => ({ taskId: n.taskId, teamId: n.teamId, key: n.key, kind: n.kind, text: n.text, url: n.url }))
       // Team claims always drop: the owning child executor died with the
       // crash, and a re-run team task re-claims from scratch.
@@ -435,6 +454,7 @@ export class Executor {
     } catch {
       /* no plan yet */
     }
+    this.rebuildReadyQueue();
     this.resumed = true;
   }
 
@@ -480,18 +500,33 @@ export class Executor {
     return this.spentTokens >= this.meta.options.maxTokens - this.synthReserveTokens();
   }
 
+  private bbCacheVersion = -1;
+  private taskTableCache = "";
+  private taskTableVersion = -1;
+  private bbPinned: string[] = [];
+  private bbRecent: string[] = [];
   private blackboardDigest(max = 1800): string {
     if (!this.notes.length) return "";
-    const fmt = (n: (typeof this.notes)[number]) =>
-      `• ${n.kind && n.kind !== "finding" ? `[${n.kind}] ` : ""}${n.key ? `[${n.key}] ` : ""}${oneLine(n.text, 160)}${n.url ? ` <${n.url}>` : ""}${n.taskId ? ` (${n.taskId})` : ""}`;
-    // Decisions and conflicts anchor mission-wide coherence and are never
-    // trimmed out of the digest; everything else shows only its recent tail.
-    const pinned = this.notes.filter((n) => n.kind === "decision" || n.kind === "conflict").map(fmt);
-    const rest = this.notes.filter((n) => n.kind !== "decision" && n.kind !== "conflict").slice(-80).map(fmt);
-    let tail = rest.join("\n");
-    const budget = Math.max(400, max - pinned.join("\n").length);
+    // Cache the formatted pinned/recent slices; rebuild only when notes change
+    // (O(n) on change, O(1) on every conductor turn that doesn't). Without this
+    // a 4000-note run filters the full array on every conductor update.
+    if (this.bbCacheVersion !== this.notes.length) {
+      const fmt = (n: (typeof this.notes)[number]) =>
+        `• ${n.kind && n.kind !== "finding" ? `[${n.kind}] ` : ""}${n.key ? `[${n.key}] ` : ""}${oneLine(n.text, 160)}${n.url ? ` <${n.url}>` : ""}${n.taskId ? ` (${n.taskId})` : ""}`;
+      this.bbPinned = [];
+      const recent: string[] = [];
+      for (const n of this.notes) {
+        if (n.kind === "decision" || n.kind === "conflict") this.bbPinned.push(fmt(n));
+        else recent.push(fmt(n));
+      }
+      this.bbRecent = recent.slice(-80);
+      this.bbCacheVersion = this.notes.length;
+    }
+    const pinnedText = this.bbPinned.join("\n");
+    let tail = this.bbRecent.join("\n");
+    const budget = Math.max(400, max - pinnedText.length);
     if (tail.length > budget) tail = tail.slice(tail.length - budget);
-    return [pinned.join("\n"), tail].filter(Boolean).join("\n");
+    return [pinnedText, tail].filter(Boolean).join("\n");
   }
 
   private searchNotes(query: string): string {
@@ -516,6 +551,15 @@ export class Executor {
 
   async run(): Promise<void> {
     this.setStatus("planning");
+
+    if (this.mode === "root" && !process.env.SWARM_CHILD) {
+      const shutdown = () => {
+        try { this.cancel(); this.journal.flushSync?.(); } catch { /* best effort */ }
+        process.exit(130);
+      };
+      process.once("SIGTERM", shutdown);
+      process.once("SIGINT", shutdown);
+    }
 
     if (this.mode === "root") {
       // Surface AIMD limiter adjustments (429 pressure) in the journal/UI.
@@ -616,7 +660,7 @@ export class Executor {
               phase: this.phaseLine(),
               plan: this.planPin(),
               nextId: this.nextId(),
-              taskTable: taskTable(this.taskList()),
+              taskTable: this.cachedTaskTable(),
               budgetLine: budgetLine({ total: this.spentTokens, cost: this.cost }, this.meta.options.maxTokens),
               extra:
                 "This run was interrupted (engine restart) and has just been RESUMED. " +
@@ -645,9 +689,40 @@ export class Executor {
     // BEFORE the conductor's first turn, so the scheduler fans out the whole wave
     // at once instead of waiting on the cheap conductor to dribble tasks.
     this.seedBuildPlanTasks();
+    this.rebuildReadyQueue();
 
     try {
       await this.conductorTurn();
+      // Cost-based approval gate: if the first wave's estimated cost exceeds
+      // the configured threshold, pause for operator approval before running.
+      // Only fires for research/forecast modes (code mode has its own plan
+      // approval via awaitPlanApproval above).
+      if (this.mode === "root" && !this.resumed && !this.codeMode() && !this.finishing) {
+        const threshold = this.cfg.costApprovalThreshold;
+        if (threshold > 0) {
+          const estCost = this.estimateWaveCost();
+          if (estCost > threshold) {
+            this.setStatus("awaiting-approval");
+            this.journal.append("log", {
+              level: "info",
+              msg: `estimated first-wave cost ~$${estCost.toFixed(2)} exceeds approval threshold $${threshold.toFixed(2)} — Approve to proceed, send a note to adjust, or Stop.`,
+            });
+            const deadline = Date.now() + Executor.APPROVAL_TIMEOUT_MS;
+            while (Date.now() < deadline && !this.planApproved && !this.ac.signal.aborted) {
+              await sleep(300);
+            }
+            if (this.ac.signal.aborted) return;
+            if (!this.planApproved) {
+              this.journal.append("log", { level: "info", msg: "cost approval timed out — proceeding autonomously." });
+            }
+            const tweakNotes = this.consumeOperatorNotes();
+            if (tweakNotes.length) {
+              this.appendConductorUpdate("Operator adjustments before proceeding:\n" + tweakNotes.map((n) => `- ${n}`).join("\n"));
+              await this.conductorTurn();
+            }
+          }
+        }
+      }
       this.setStatus("running");
       await this.mainLoop();
       // Strict verification: one completeness review before synthesis; if it
@@ -746,7 +821,7 @@ export class Executor {
     const tasks = this.taskList();
     const reports = tasks.length ? tasks.map(reportBlock).join("\n\n") : "(no tasks were completed)";
     try {
-      const res = await chat(this.cfg, {
+      const res = await this.chatClient(this.cfg, {
         model: this.meta.options.conductorModel,
         priority: "high",
         messages: [
@@ -1080,7 +1155,7 @@ export class Executor {
     const warn = (m: string) => this.journal.append("log", { level: "warn", msg: `research: ${m}` });
     try {
       // 1) Triage — does this need external grounding, and what to search?
-      const tri = await chat(this.cfg, {
+      const tri = await this.chatClient(this.cfg, {
         model: this.resolveModel("cheap"),
         messages: [{ role: "user", content: researchTriagePrompt(this.meta.mission, profile) }],
         thinking: false,
@@ -1185,7 +1260,7 @@ export class Executor {
   /** One strong-tier distill of the research corpus into a ProductSpec, or null on failure. */
   private async distillProductSpec(profile: RepoProfile, corpus: string, sources: string[]): Promise<ProductSpec | null> {
     try {
-      const res = await chat(this.cfg, {
+      const res = await this.chatClient(this.cfg, {
         model: this.resolveModel("strong"),
         messages: [{ role: "user", content: productSpecPrompt(this.meta.mission, profile, corpus, sources) }],
         thinking: true,
@@ -1202,7 +1277,7 @@ export class Executor {
   /** Cheap-tier adversarial critique: concrete capabilities/screens/states the spec is missing. */
   private async critiqueSpec(spec: ProductSpec): Promise<string[]> {
     try {
-      const res = await chat(this.cfg, {
+      const res = await this.chatClient(this.cfg, {
         model: this.resolveModel("cheap"),
         messages: [{ role: "user", content: specCritiquePrompt(this.meta.mission, spec) }],
         thinking: false,
@@ -1221,7 +1296,7 @@ export class Executor {
   /** Strong-tier re-distill that folds reviewer gaps back into the spec, or null on failure. */
   private async reviseSpec(corpus: string, spec: ProductSpec, gaps: string[]): Promise<ProductSpec | null> {
     try {
-      const res = await chat(this.cfg, {
+      const res = await this.chatClient(this.cfg, {
         model: this.resolveModel("strong"),
         messages: [{ role: "user", content: specRevisePrompt(this.meta.mission, corpus, spec, gaps) }],
         thinking: true,
@@ -1291,7 +1366,7 @@ export class Executor {
   ): Promise<{ modules: BuildModule[]; scaffoldFirst: boolean; integrationPerWave: boolean } | null> {
     const { ambition, maxModules, tier, greenfield } = opts;
     try {
-      const res = await chat(this.cfg, {
+      const res = await this.chatClient(this.cfg, {
         model: this.resolveModel(tier),
         messages: [
           {
@@ -1632,7 +1707,7 @@ export class Executor {
     const greenfield = this.repoProfile?.greenfield ?? false;
     let items: string[] = [];
     try {
-      const res = await chat(this.cfg, {
+      const res = await this.chatClient(this.cfg, {
         model: this.resolveModel(tier),
         messages: [{ role: "user", content: acceptanceCriteriaSplitPrompt(this.meta.mission, raw, { ambition, cap, greenfield, spec: this.productSpec }) }],
         thinking: ambition === "exhaustive",
@@ -1773,7 +1848,7 @@ export class Executor {
         // mechanical, matching the other cheap-model sub-tasks (sim structure,
         // coherence probe, market same-question check).
         const model = this.cfg.cheapModel || this.meta.options.model;
-        const res = await chat(this.cfg, {
+        const res = await this.chatClient(this.cfg, {
           model,
           priority: "high",
           messages: [{ role: "user", content: prompt }],
@@ -1895,7 +1970,7 @@ export class Executor {
     const timingFix =
       'the mission asks WHEN something happens — return a single "date" forecast of the TIMING (when it occurs), NOT a "which"/"who" (mc) or a "will-it-by-DATE" (binary) question. Do not change what is being forecast.';
     const ask = async (prompt: string, maxTokens: number): Promise<string> => {
-      const res = await chat(this.cfg, {
+      const res = await this.chatClient(this.cfg, {
         model: this.meta.options.conductorModel,
         priority: "high",
         messages: [{ role: "user", content: prompt }],
@@ -2233,13 +2308,20 @@ export class Executor {
       /* equal weights */
     }
     const weights = panel.map((t) => mw[t.forecast!.method] ?? 1);
+    // Panel-size conditioning: a smaller panel carries more individual information
+    // per member (needs more extremization); a larger panel is already closer to
+    // the crowd average (needs less). Scale the fitted k proportionally to the
+    // reference panel size (5) vs the current panel size.
+    const panelK = q.kind === "binary" || q.kind === "mc"
+      ? 1 + (k - 1) * (5 / Math.max(2, panel.length))
+      : k;
     let agg: AggregateForecast;
     try {
       agg =
         q.kind === "binary"
-          ? aggregateBinary(panel.map((t) => t.forecast!.probability!), scaleK(k, overlap), weights)
+          ? aggregateBinary(panel.map((t) => t.forecast!.probability!), scaleK(panelK, overlap), weights)
           : q.kind === "mc"
-            ? aggregateMc(panel.map((t) => t.forecast!.optionProbs!), q.options ?? [], scaleK(k, overlap), weights)
+            ? aggregateMc(panel.map((t) => t.forecast!.optionProbs!), q.options ?? [], scaleK(panelK, overlap), weights)
             : aggregateQuantiles(panel.map((t) => t.forecast!.quantiles!), k);
     } catch (e) {
       this.journal.append("log", { level: "error", msg: `forecast aggregation failed (${q.id}): ${errMsg(e)}` });
@@ -2550,7 +2632,33 @@ export class Executor {
       // Same-question check: term overlap can't tell direction or deadline
       // apart ("Will X happen by June?" vs "Will X be banned by June?").
       const model = this.cfg.cheapModel || this.meta.options.model;
-      const res = await chat(this.cfg, {
+      // Monetary-amount / unit check: extract numbers from both the question
+      // and the market title, and reject if the magnitudes differ by >10x
+      // (e.g. "$5 billion" vs "$5 million" — term overlap passes but the
+      // magnitudes are in different universes).
+      const qNums = (q.text.match(/\$?([\d,.]+)\s*(billion|million|trillion|thousand|B|M|T|K)?/gi) || [])
+        .map((m) => {
+          const n = parseFloat(m.replace(/[^\d.]/g, ""));
+          const unit = /billion|B/i.test(m) ? 1e9 : /million|M/i.test(m) ? 1e6 : /trillion|T/i.test(m) ? 1e12 : /thousand|K/i.test(m) ? 1e3 : 1;
+          return n * unit;
+        })
+        .filter((n) => n > 0);
+      const mNums = (best.title.match(/\$?([\d,.]+)\s*(billion|million|trillion|thousand|B|M|T|K)?/gi) || [])
+        .map((m) => {
+          const n = parseFloat(m.replace(/[^\d.]/g, ""));
+          const unit = /billion|B/i.test(m) ? 1e9 : /million|M/i.test(m) ? 1e6 : /trillion|T/i.test(m) ? 1e12 : /thousand|K/i.test(m) ? 1e3 : 1;
+          return n * unit;
+        })
+        .filter((n) => n > 0);
+      if (qNums.length && mNums.length) {
+        const qMax = Math.max(...qNums);
+        const mMax = Math.max(...mNums);
+        if (qMax > 0 && mMax > 0 && (qMax / mMax > 10 || mMax / qMax > 10)) {
+          this.journal.append("log", { level: "info", msg: `market anchor rejected: monetary magnitude mismatch (question ~${qMax.toExponential(2)}, market ~${mMax.toExponential(2)})` });
+          return null;
+        }
+      }
+      const res = await this.chatClient(this.cfg, {
         model,
         priority: "high",
         messages: [
@@ -2564,15 +2672,26 @@ Resolution date: ${q.resolutionDate}
 
 MARKET: [${best.platform}] ${best.title}${best.closes ? ` (closes ${best.closes})` : ""}
 
-Same event, same direction (the market's YES means this question's YES), compatible deadline? Reply with exactly YES or NO.`,
+Compare side-by-side:
+1. Same event? (the market's YES must mean this question's YES)
+2. Same direction? (not the inverse)
+3. Compatible deadline?
+
+Reply with exactly one word: SAME, DIFFERENT, or UNCERTAIN.`,
           },
         ],
         thinking: false,
-        maxTokens: 8,
+        maxTokens: 12,
         signal: deadline.signal,
       });
       this.onUsage(model, res.usage);
-      if (!/^\s*YES\b/i.test(res.content || "")) return null;
+      // Reject UNCERTAIN — a wrong anchor is worse than none.
+      if (!/^\s*SAME\b/i.test(res.content || "")) {
+        if (/^\s*UNCERTAIN\b/i.test(res.content || "")) {
+          this.journal.append("log", { level: "info", msg: "market anchor rejected: same-question check returned UNCERTAIN" });
+        }
+        return null;
+      }
       return {
         platform: best.platform,
         url: best.url,
@@ -2724,7 +2843,7 @@ Same event, same direction (the market's YES means this question's YES), compati
     const model = this.cfg.cheapModel || this.meta.options.model;
     let proposal: ReturnType<typeof parseSimStructure> = null;
     try {
-      const res = await chat(this.cfg, {
+      const res = await this.chatClient(this.cfg, {
         model,
         priority: "high",
         messages: [{ role: "user", content: simStructurePrompt(q, catalog, evidence) }],
@@ -2750,7 +2869,14 @@ Same event, same direction (the market's YES means this question's YES), compati
     }
     // A matched pack may request a Student-t copula (ν) for joint tail dependence
     // among its grounded drivers; otherwise the Gaussian copula (ν=∞).
-    const copulaDf = this.domainMatch ? packById(this.domainMatch.pack)?.copulaDf : undefined;
+    // A matched pack may request a Student-t copula (ν) for joint tail dependence
+    // among its grounded drivers; otherwise the Gaussian copula (ν=∞). For
+    // generic (no pack) finance/economic questions, default to a t-copula with
+    // ν=6 — the same as the finance domain — because fat-tail co-movement is
+    // the central risk in financial scenarios (the 2008 CDO failure was exactly
+    // a Gaussian copula underestimating tail dependence).
+    const packDf = this.domainMatch ? packById(this.domainMatch.pack)?.copulaDf : undefined;
+    const copulaDf = packDf ?? (this.isFinanceQuestion(q) ? 6 : undefined);
     const result = runSimulation(v.drivers, v.spec, v.deps, 10_000, 1738, agg, copulaDf);
     let w = 0;
     try {
@@ -2950,6 +3076,18 @@ PROTOCOL
         this.journal.append("log", { level: "warn", msg: "coherence probe forecast was unusable — panel unchanged" });
         return;
       }
+      // Evidence quality gate: a probe with no sources or a thin rationale
+      // (<100 words) is just contrarian for its own sake — don't let it move
+      // the panel. The probe must earn its influence with real evidence.
+      const rationaleWords = (f.rationale ?? "").split(/\s+/).filter(Boolean).length;
+      const sourceCount = (this.parseSources(args.sources)).length;
+      if (sourceCount === 0 || rationaleWords < 100) {
+        this.journal.append("log", {
+          level: "info",
+          msg: `coherence probe for ${q.id ?? "question"} skipped: insufficient evidence (${sourceCount} sources, ${rationaleWords} words — needs >=1 source and >=100 words)`,
+        });
+        return;
+      }
       // Flip into P(YES) space. The prior was committed in P(NO) space too —
       // drop it rather than risk a half-flipped pair (exempt from the gate).
       f.probability = clampProb(1 - f.probability);
@@ -3059,12 +3197,8 @@ PROTOCOL
       sharedNotes: this.notes,
     });
     await child.run();
-    // The sub-swarm is over: claims its tasks left behind (e.g. after a child
-    // cancellation) are no longer live and must not haunt the shared board.
-    for (let i = this.notes.length - 1; i >= 0; i--) {
-      const n = this.notes[i];
-      if (n.kind === "claim" && n.teamId === task.id) this.notes.splice(i, 1);
-    }
+    // Release all claims held by the ended team.
+    this.blackboard.releaseTeamClaims(task.id);
     if (this.ac.signal.aborted) {
       this.finalizeTask(task, "failed", "run cancelled");
       return;
@@ -3084,6 +3218,19 @@ PROTOCOL
       while (!this.finishing) {
         this.drainControl();
         if (this.finishing) break;
+        if (this.paused) {
+          // Paused: let inflight tasks drain, but don't start new ones.
+          // When resumed, the loop continues normally.
+          if (this.inflight.size > 0) {
+            await Promise.race([...this.inflight.values()]);
+            this.drainControl();
+            this.drainSettled();
+            continue;
+          }
+          // Nothing running — sleep briefly and re-check for resume.
+          await sleep(500);
+          continue;
+        }
         if (this.budgetExceeded()) {
           this.finishing = true;
           this.finishReason = "token budget reached";
@@ -3144,15 +3291,28 @@ PROTOCOL
         // at 100 agents, settles arrive constantly, and waking the conductor
         // for every one of them serializes the whole swarm on its turns.
         await Promise.race([...this.inflight.values()]);
-        const debounceMs = Number(process.env.SWARM_SETTLE_DEBOUNCE_MS ?? "2000");
+        // Adaptive debounce: a fast conductor (short turns) can afford to batch
+        // more settles (longer quiet period); a slow conductor should be woken
+        // sooner so the swarm doesn't pile up while it processes. ~40% of the
+        // last turn's duration, clamped to [500ms, 5s]. Env override preserved.
+        const envDebounce = Number(process.env.SWARM_SETTLE_DEBOUNCE_MS ?? "0");
+        const debounceMs = envDebounce > 0
+          ? envDebounce
+          : Math.min(5000, Math.max(500, Math.round(this.lastConductorTurnMs * 0.4)));
         const settleCap = Math.max(3, Math.ceil(this.activeWorkerCount() / 8));
-        while (debounceMs > 0 && this.inflight.size > 0 && this.settledSinceUpdate.length < settleCap) {
-          const before = this.settledSinceUpdate.length;
+        while (debounceMs > 0 && this.inflight.size > 0 && this.scheduler.settledSinceUpdate.length < settleCap) {
+          const before = this.scheduler.settledSinceUpdate.length;
           await Promise.race([...this.inflight.values(), sleep(debounceMs)]);
-          if (this.settledSinceUpdate.length === before) break; // quiet period — flush to the conductor
+          if (this.scheduler.settledSinceUpdate.length === before) break; // quiet period — flush to the conductor
           this.drainControl();
           if (this.finishing) break;
           this.startReadyTasks(); // settles free dep chains; don't idle workers during the debounce
+          // Wave-boundary flush: if every task in the current wave has settled,
+          // break the debounce immediately — the conductor needs to react to
+          // wave completion (spawn the next wave) without waiting for the quiet period.
+          const maxWave = Math.max(0, ...this.taskList().map((t) => t.wave));
+          const waveTasks = this.taskList().filter((t) => t.wave === maxWave);
+          if (waveTasks.length > 0 && waveTasks.every((t) => ["done", "failed", "blocked"].includes(t.status))) break;
         }
         this.drainControl();
         const reports = this.drainSettled();
@@ -3174,18 +3334,19 @@ PROTOCOL
     if (this.cfg.verification !== "strict" || this.gapPassDone) return false;
     if (this.fatal || this.ac.signal.aborted || this.budgetExceeded()) return false;
     if (this.finishReason.includes("cancel") || this.finishReason.includes("conductor unavailable")) return false;
+    if (this.conductorBreaker.shouldDegrade) return false;
     if (!this.taskList().some((t) => t.status === "done")) return false;
     this.gapPassDone = true;
     let verdict = "";
     try {
-      const res = await chat(this.cfg, {
+      const res = await this.chatClient(this.cfg, {
         model: this.meta.options.conductorModel,
         messages: [
           {
             role: "user",
             content: completenessPrompt(
               this.meta.mission,
-              taskTable(this.taskList()),
+              this.cachedTaskTable(),
               truncateMiddle(this.taskList().map(reportBlock).join("\n\n"), 80_000, "chars")
             ),
           },
@@ -3269,7 +3430,7 @@ PROTOCOL
     this.reviewRounds++;
     let verdict = "";
     try {
-      const res = await chat(this.cfg, {
+      const res = await this.chatClient(this.cfg, {
         model: this.resolveModel("strong"),
         messages: [{ role: "user", content: codeReviewPrompt(this.meta.mission, this.acceptanceItems, truncateMiddle(diff, 100_000, "chars")) }],
         thinking: false,
@@ -3354,7 +3515,7 @@ PROTOCOL
     const stubBlock = formatStubFindings(stubs);
     let verdict = "";
     try {
-      const res = await chat(this.cfg, {
+      const res = await this.chatClient(this.cfg, {
         model: this.resolveModel("strong"),
         messages: [
           {
@@ -3362,7 +3523,7 @@ PROTOCOL
             content: codeParityPrompt(
               this.meta.mission,
               this.acceptanceItems,
-              taskTable(this.taskList()),
+              this.cachedTaskTable(),
               truncateMiddle(this.taskList().map(reportBlock).join("\n\n"), 40_000, "chars"),
               truncateMiddle(diff, 60_000, "chars"),
               stubBlock
@@ -3532,7 +3693,7 @@ PROTOCOL
       this.designText = designSpecBlock(this.productSpec);
     } else {
       try {
-        const res = await chat(this.cfg, {
+        const res = await this.chatClient(this.cfg, {
           model: this.resolveModel("strong"),
           messages: [{ role: "user", content: designKnowledgePrompt(this.meta.mission) }],
           thinking: false,
@@ -3696,15 +3857,45 @@ PROTOCOL
       browser = new HeadlessBrowser();
       await browser.start({ timeoutMs: 25_000 });
       await browser.navigate(server.url, 45_000);
-      const builtShot = await browser.screenshotDataUrl();
+      // Multi-viewport screenshots: a responsive app may look correct at 1280px
+      // but be broken at 375px. Capture at mobile (375), tablet (768), and
+      // desktop (1280) so the vision model can assess all three in one call.
+      const viewports = [
+        { w: 375, h: 812, label: "mobile" },
+        { w: 768, h: 1024, label: "tablet" },
+        { w: 1280, h: 800, label: "desktop" },
+      ];
       const shotDir = path.join(this.runDirPath, "artifacts", `visual-round-${this.visualRounds}`);
       ensureDir(shotDir);
-      try {
-        fs.writeFileSync(path.join(shotDir, "built-home.png"), Buffer.from(builtShot.split(",")[1] ?? "", "base64"));
-      } catch {
-        /* artifact best-effort */
+      const builtShots: string[] = [];
+      const screenshots: string[] = [];
+      for (const vp of viewports) {
+        try {
+          await browser.setViewport(vp.w, vp.h);
+          await sleep(300); // let layout settle after resize
+          const shot = await browser.screenshotDataUrl();
+          builtShots.push(shot);
+          const fname = `built-${vp.label}.png`;
+          try {
+            fs.writeFileSync(path.join(shotDir, fname), Buffer.from(shot.split(",")[1] ?? "", "base64"));
+            screenshots.push(`artifacts/visual-round-${this.visualRounds}/${fname}`);
+          } catch {
+            /* artifact best-effort */
+          }
+        } catch {
+          /* viewport set may fail on some browsers — skip this size */
+        }
       }
-      const screenshots = [`artifacts/visual-round-${this.visualRounds}/built-home.png`];
+      await browser.resetViewport();
+      // Fallback: if all viewport screenshots failed, try a single default shot.
+      if (!builtShots.length) {
+        const shot = await browser.screenshotDataUrl();
+        builtShots.push(shot);
+        try {
+          fs.writeFileSync(path.join(shotDir, "built-default.png"), Buffer.from(shot.split(",")[1] ?? "", "base64"));
+          screenshots.push(`artifacts/visual-round-${this.visualRounds}/built-default.png`);
+        } catch { /* best-effort */ }
+      }
 
       // Functional smoke: which primary controls do nothing / throw?
       const deadControls = await this.smokeControls(browser, server.url);
@@ -3745,7 +3936,7 @@ PROTOCOL
               {
                 role: "user",
                 content: visualParityPrompt({ mission: this.meta.mission, designText, deadControls: suspectLabels, hasReference: refImages.length > 0 }),
-                imageParts: [...refImages, builtShot],
+                imageParts: [...refImages, ...builtShots],
               },
             ],
             thinking: false,
@@ -3761,7 +3952,7 @@ PROTOCOL
       if (!verdict) {
         const snap = await this.structuralSnapshot(browser).catch(() => "");
         try {
-          const res = await chat(this.cfg, {
+          const res = await this.chatClient(this.cfg, {
             model: this.resolveModel("strong"),
             messages: [{ role: "user", content: visualParityPrompt({ mission: this.meta.mission, designText, deadControls: suspectLabels, hasReference: false, structural: snap || "(snapshot unavailable)" }) }],
             thinking: false,
@@ -3879,6 +4070,7 @@ PROTOCOL
     if (!this.codeMode() || !this.codeGateEnabled() || this.gatePassDone) return false;
     if (this.fatal || this.ac.signal.aborted || this.budgetExceeded()) return false;
     if (this.finishReason.includes("cancel") || this.finishReason.includes("conductor unavailable")) return false;
+    if (this.conductorBreaker.shouldDegrade) return false;
     if (!this.taskList().some((t) => t.status === "done")) return false;
 
     // The gate runs the real build/test against the LIVE tree — quiesce first so
@@ -3898,8 +4090,10 @@ PROTOCOL
       if (this.codeRepoMapEnabled() && !this.repoMap) await this.refreshRepoMap();
     }
 
+    const gateStart = Date.now();
     const result = await this.runGateChecks();
-    this.journal.append("code.gate", { green: result.green, skipped: result.skipped ?? false, summary: clip(result.summary, 2000) });
+    const gateMs = Date.now() - gateStart;
+    this.journal.append("code.gate", { green: result.green, skipped: result.skipped ?? false, summary: clip(result.summary, 2000), durationMs: gateMs, checks: result.ran });
 
     // No build/test command detected: the tree was NOT verified. Never claim
     // green or make a "green-gate passed" commit — tell the synth honestly.
@@ -3988,42 +4182,48 @@ PROTOCOL
         }
       }
     }
-    const order: (keyof CodeCommands)[] = ["build", "typecheck", "test"];
     const ran: CodeGateResult["ran"] = [];
     const parts: string[] = [];
     let green = true;
     let testParsed: ReturnType<typeof parseCheckOutput> | undefined;
-    for (const check of order) {
-      const cmd = cmds[check];
-      if (!cmd) continue;
-      let out: string;
-      let code: number | null;
-      let timedOut = false;
+    // Build runs first (typecheck and test depend on its output). Fail-fast
+    // on a broken build — no point running the others.
+    if (cmds.build) {
       try {
-        const r = await this.sandbox.exec(cmd, { cwd, timeoutSec: 600, signal: this.ac.signal });
-        out = r.out;
-        code = r.code;
-        timedOut = r.timedOut;
+        const r = await this.sandbox.exec(cmds.build, { cwd, timeoutSec: 600, signal: this.ac.signal });
+        if (r.timedOut) { parts.push("build: TIMED OUT"); ran.push({check:"build",pass:false,failed:1,total:1}); return {green:false,ran,summary:parts.join("\n"),skipped:false}; }
+        const p = parseCheckOutput("build", r.out, r.code);
+        ran.push({check:"build",pass:p.pass,failed:p.failed,total:p.total});
+        parts.push(formatCheckResult("build",cmds.build,p,"—"));
+        if (!p.pass) return {green:false,ran,summary:parts.join("\n"),skipped:false};
       } catch (e) {
-        parts.push(`${check} (${cmd}): ERROR — ${errMsg(e)}`);
-        ran.push({ check, pass: false, failed: 1, total: 1 });
-        green = false;
-        break;
+        parts.push("build: ERROR — " + errMsg(e));
+        ran.push({check:"build",pass:false,failed:1,total:1});
+        return {green:false,ran,summary:parts.join("\n"),skipped:false};
       }
-      if (timedOut) {
-        parts.push(`${check} (${cmd}): TIMED OUT after 600s`);
-        ran.push({ check, pass: false, failed: 1, total: 1 });
-        green = false;
-        break;
+    }
+    // Typecheck and test are independent given a built tree — run them in
+    // parallel to cut gate wall-clock time (30s typecheck + 120s test -> 120s
+    // parallel instead of 150s serial).
+    const checks: (keyof CodeCommands)[] = ["typecheck", "test"];
+    const parallel = checks.filter((ch) => cmds[ch]).map(async (ch) => {
+      try {
+        const r = await this.sandbox.exec(cmds[ch]!, { cwd, timeoutSec: 600, signal: this.ac.signal });
+        return { ch, out: r.out, code: r.code, timedOut: r.timedOut };
+      } catch (e) {
+        return { ch, out: "", code: -1, timedOut: false, error: errMsg(e) };
       }
-      const parsed = parseCheckOutput(check, out, code);
-      if (check === "test") testParsed = parsed;
-      ran.push({ check, pass: parsed.pass, failed: parsed.failed, total: parsed.total });
-      parts.push(formatCheckResult(check, cmd, parsed, "—"));
-      if (!parsed.pass) {
-        green = false;
-        break; // fail-fast: no point running tests on a broken build
-      }
+    });
+    const results = await Promise.all(parallel);
+    for (const res of results.sort((a, b) => checks.indexOf(a.ch) - checks.indexOf(b.ch))) {
+      const cmd = cmds[res.ch]!;
+      if ("error" in res && res.error) { parts.push(res.ch + ": ERROR — " + res.error); ran.push({check:res.ch,pass:false,failed:1,total:1}); green = false; continue; }
+      if (res.timedOut) { parts.push(res.ch + ": TIMED OUT"); ran.push({check:res.ch,pass:false,failed:1,total:1}); green = false; continue; }
+      const p = parseCheckOutput(res.ch, res.out, res.code);
+      if (res.ch === "test") testParsed = p;
+      ran.push({check:res.ch,pass:p.pass,failed:p.failed,total:p.total});
+      parts.push(formatCheckResult(res.ch,cmd,p,"—"));
+      if (!p.pass) green = false;
     }
     // TDD guard: under TDD with acceptance criteria, "it compiles" is NOT green.
     // A build that passes while no tests genuinely ran leaves every criterion
@@ -4111,14 +4311,15 @@ PROTOCOL
 
   private async conductorTurn(): Promise<void> {
     if (this.finishing) return;
+    const turnStart = Date.now();
     // Re-bound the history every turn — the nudge loop and tool-result pushes
     // below grow it outside appendConductorUpdate's trim.
-    this.trimConductorHistory();
     const tools = [SPAWN_TASKS_TOOL, SET_PHASE_TOOL, UPDATE_PLAN_TOOL, CONDUCTOR_READ_REPORT_TOOL, WAIT_TOOL, FINISH_TOOL];
+    this.trimConductorHistory(tools);
     for (let attempt = 0; attempt < 3; attempt++) {
       let res: ChatResult;
       try {
-        res = await chat(this.cfg, {
+        res = await this.chatClient(this.cfg, {
           model: this.meta.options.conductorModel,
           messages: this.conductorMessages,
           tools,
@@ -4150,22 +4351,35 @@ PROTOCOL
         // Circuit breaker: a transient failure degrades to "wait" so the loop
         // keeps draining tasks, but repeated consecutive failures must end the
         // run with a clear reason rather than spin forever.
-        this.conductorFailures++;
-        if (this.conductorFailures >= 5) {
+        this.conductorBreaker.recordFailure();
+        if (this.conductorBreaker.shouldTrip) {
           this.finishing = true;
-          this.finishReason = `conductor unavailable: ${this.conductorFailures} consecutive call failures (last: ${msg})`;
+          const cf = this.conductorBreaker.consecutiveFailures;
+          const rate = Math.round(this.conductorBreaker.failureRate * 100);
+          this.finishReason = `conductor unavailable: ${cf} consecutive failures (${rate}% failure rate over ${this.conductorBreaker.attempts} attempts, last: ${msg})`;
           return;
         }
+        if (this.conductorBreaker.shouldDegrade) {
+          this.journal.append("log", {
+            level: "warn",
+            msg: `conductor degraded: ${this.conductorBreaker.consecutiveFailures} recent failures`,
+          });
+        }
         const scale = Number(process.env.SWARM_BACKOFF_SCALE || "1") || 1;
-        const backoff = [2_000, 5_000, 15_000, 30_000][Math.min(this.conductorFailures - 1, 3)] * scale;
+        const cf = this.conductorBreaker.consecutiveFailures;
+        const backoff = [2_000, 5_000, 15_000, 30_000][Math.min(cf - 1, 3)] * scale;
         await new Promise((r) => setTimeout(r, backoff));
         this.lastConductorAction = "error";
         return;
       }
-      this.conductorFailures = 0;
+      this.conductorBreaker.recordSuccess();
       this.onUsage(this.meta.options.conductorModel, res.usage);
 
       if (res.content.trim()) this.journal.append("conductor.say", { text: clip(res.content, 4000) });
+      // Journal the full reasoning_content so the conductor's strategic thinking
+      // is auditable even after trimConductorHistory zeros it out. Optional:
+      // behind a config flag to limit journal size on very long runs.
+      if (res.reasoning?.trim()) this.journal.append("conductor.reasoning", { text: clip(res.reasoning, 8000) });
 
       if (res.toolCalls.length === 0) {
         this.conductorMessages.push({ role: "assistant", content: res.content, reasoning_content: res.reasoning });
@@ -4187,6 +4401,18 @@ PROTOCOL
       for (const call of res.toolCalls) {
         const args = safeArgs(call.function.arguments);
         let toolResult = "ok";
+        if (args === undefined) {
+          this.journal.append("log", {
+            level: "warn",
+            msg: `conductor: malformed tool-call arguments for ${call.function.name}: ${clip(call.function.arguments, 300)}`,
+          });
+          this.conductorMessages.push({
+            role: "tool",
+            tool_call_id: call.id,
+            content: `ERROR: arguments were not valid JSON. Call ${call.function.name} again with valid JSON arguments.`,
+          });
+          continue;
+        }
         if (call.function.name === "spawn_tasks") {
           toolResult = this.handleSpawn(args);
           acted = "spawn";
@@ -4247,6 +4473,7 @@ PROTOCOL
     }
     // Conductor refused to use tools 3x — default to waiting.
     this.lastConductorAction = "wait";
+    this.lastConductorTurnMs = Date.now() - turnStart;
   }
 
   /**
@@ -4346,6 +4573,8 @@ PROTOCOL
         // also enforces disjointness at write time) and best-of-N ensemble size.
         ownedFiles: this.codeMode() ? codeOwnedFiles(rawSpec) : undefined,
         ensemble: this.codeMode() && this.codeEnsembleEnabled() ? codeEnsembleN(rawSpec, this.cfg.codeEnsembleN ?? 3) : undefined,
+        maxAttempts: typeof rawSpec.maxAttempts === "number" && Number.isFinite(rawSpec.maxAttempts) ? Math.min(5, Math.max(1, Math.round(rawSpec.maxAttempts))) : undefined,
+        costEstimate: this.avgCostForRole(role),
         status: "pending",
         attempt: 1,
         wave,
@@ -4355,12 +4584,39 @@ PROTOCOL
       };
       this.tasks.set(id, task);
       this.taskOrder.push(id);
+      for (const dep of deps) {
+        const list = this.scheduler.dependents.get(dep) ?? [];
+        list.push(id);
+        this.scheduler.dependents.set(dep, list);
+      }
+      this.pushReady(id);
       created.push(id);
       this.journal.append("task.created", { task });
     });
 
     if (specs.length > accepted.length) {
       warnings.push(`only ${accepted.length}/${specs.length} accepted (task cap)`);
+    }
+    // Dep-graph validation: warn when a code task's owned files overlap with
+    // another task's owned files in the same batch (a write conflict the guard
+    // would catch at write time, but a spawn-time warning lets the conductor
+    // fix the plan before wasting a worker).
+    if (this.codeMode()) {
+      const ownedMap = new Map<string, string>();
+      for (const t of this.taskList()) {
+        if (t.ownedFiles) for (const f of t.ownedFiles) ownedMap.set(f, t.id);
+      }
+      for (const spec of accepted) {
+        const files = codeOwnedFiles(spec as TaskSpec & { owned_files?: unknown; ownedFiles?: unknown });
+        if (!files) continue;
+        for (const f of files) {
+          const owner = ownedMap.get(f);
+          if (owner && !spec.deps?.includes(owner)) {
+            warnings.push(`${spec.title ?? "task"}: owns ${f} already owned by ${owner} — add deps:[${owner}] or use different files`);
+          }
+          ownedMap.set(f, `(new: ${spec.title ?? "?"})`);
+        }
+      }
     }
     return `Created ${created.join(", ")}.${warnings.length ? " Notes: " + warnings.join("; ") + "." : ""}`;
   }
@@ -4370,11 +4626,7 @@ PROTOCOL
     return `T${this.taskCounter}`;
   }
 
-  private currentWave(): number {
-    let w = 0;
-    for (const t of this.tasks.values()) w = Math.max(w, t.wave);
-    return w + 1;
-  }
+  private currentWave(): number { return this.scheduler.currentWave(); }
 
   /** The conductor's living plan document (mission-plan.md). */
   private planDoc = "";
@@ -4394,6 +4646,18 @@ PROTOCOL
   }
 
   /** Full text for the reports that matter, one-liners past the cap. */
+  private cachedTaskTable(): string {
+    // Cache the formatted task table; rebuild only when the task count changes
+    // (a proxy for "something changed"). Without this, taskTable() reformats
+    // the full task list on every conductor update — O(n) per turn.
+    const version = this.tasks.size;
+    if (this.taskTableVersion !== version) {
+      this.taskTableCache = this.cachedTaskTable();
+      this.taskTableVersion = version;
+    }
+    return this.taskTableCache;
+  }
+
   private digestReports(reports: Task[]): string[] {
     const CAP = 12;
     if (reports.length <= CAP) return reports.map(reportBlock);
@@ -4422,7 +4686,7 @@ PROTOCOL
         phase: this.phaseLine(),
         plan: this.planPin(),
         nextId: this.nextId(),
-        taskTable: taskTable(this.taskList()),
+        taskTable: this.cachedTaskTable(),
         budgetLine: budgetLine({ total: this.spentTokens, cost: this.cost }, this.meta.options.maxTokens),
         extra,
       }),
@@ -4467,7 +4731,7 @@ PROTOCOL
     return clip(lines.join("\n"), 8000);
   }
 
-  private trimConductorHistory(): void {
+  private trimConductorHistory(tools?: ToolSchema[]): void {
     const MAX = 60;
     const LEDGER_MARK = "MISSION LEDGER";
     const setLedger = () => {
@@ -4475,10 +4739,6 @@ PROTOCOL
       if (this.conductorMessages[1]?.content?.includes(LEDGER_MARK)) this.conductorMessages[1] = msg;
       else this.conductorMessages.splice(1, 0, msg);
     };
-    // Old conductor turns carry the bulk in thinking traces and verbose prose;
-    // the durable decisions live in the ledger and the plan pin. Compact them
-    // in place before resorting to dropping whole messages. (sanitizeMessages
-    // backfills reasoning_content with "" for DeepSeek tool-call turns.)
     for (let i = 1; i < this.conductorMessages.length - 6; i++) {
       const m = this.conductorMessages[i];
       if (m.role !== "assistant") continue;
@@ -4488,117 +4748,47 @@ PROTOCOL
     if (this.conductorMessages.length > MAX) {
       const system = this.conductorMessages[0];
       const tail = this.conductorMessages.slice(-(MAX - 2));
-      // Don't begin the tail on an orphic tool result.
-      while (tail.length && tail[0].role === "tool") tail.shift();
       this.conductorMessages = [system, ...tail];
       setLedger();
     }
-    // Count alone doesn't bound size: every update embeds the full task table,
-    // so a deep run can blow the model window long before 60 messages. The
-    // mission itself lives in the system message and always survives.
     const budget = Math.floor(contextLimitFor(this.cfg, this.meta.options.conductorModel) * 0.75);
-    if (estimateMessages(this.conductorMessages) <= budget) return;
-    setLedger();
-    while (estimateMessages(this.conductorMessages) > budget && this.conductorMessages.length > 10) {
-      this.conductorMessages.splice(2, 1);
-      // Never leave tool results whose assistant turn was dropped.
-      while (this.conductorMessages[2]?.role === "tool") this.conductorMessages.splice(2, 1);
+    if (estimateMessages(this.conductorMessages, tools) <= budget) {
+      this.conductorMessages = pruneOrphanedToolMessages(this.conductorMessages);
+      return;
     }
+    setLedger();
+    while (estimateMessages(this.conductorMessages, tools) > budget && this.conductorMessages.length > 10) {
+      this.conductorMessages.splice(2, 1);
+    }
+    this.conductorMessages = pruneOrphanedToolMessages(this.conductorMessages);
   }
 
   // ---------------------------------------------------------------- scheduling
 
-  private taskList(): Task[] {
-    return this.taskOrder.map((id) => this.tasks.get(id)!).filter(Boolean);
+  private taskList(): Task[] { return this.scheduler.taskList(); }
+
+  private runnableTasks(): Task[] { return this.scheduler.runnableTasks(); }
+  private taskPriority(id: string): number { return this.scheduler.taskPriority(id); }
+  private pushReady(id: string): void { this.scheduler.pushReady(id); }
+  private rebuildReadyQueue(): void { this.scheduler.rebuildReadyQueue(); }
+
+  private hasOpenWork(): boolean { return this.scheduler.hasOpenWork(); }
+
+  private rootFailure(id: string): Task | undefined { return this.scheduler.rootFailure(id); }
+
+  private blockStuckTasks(): void { this.scheduler.blockStuckTasks(); }
+
+  private get degradedWorkers(): number | null {
+    return this.conductorBreaker.shouldDegrade
+      ? Math.max(1, Math.floor(this.meta.options.maxWorkers / 2))
+      : null;
   }
 
-  private runnableTasks(): Task[] {
-    return this.taskList().filter(
-      (t) => t.status === "pending" && t.deps.every((d) => this.tasks.get(d)?.status === "done")
-    );
-  }
+  private activeWorkerCount(): number { return this.scheduler.activeWorkerCount(); }
 
-  private hasOpenWork(): boolean {
-    return this.taskList().some((t) => ["pending", "running", "verifying"].includes(t.status));
-  }
+  private startReadyTasks(): void { this.scheduler.startReadyTasks(); }
 
-  /** Walk a failed/blocked dep chain down to the task that actually failed. */
-  private rootFailure(id: string): Task | undefined {
-    let cur = this.tasks.get(id);
-    const seen = new Set<string>();
-    while (cur && !seen.has(cur.id)) {
-      seen.add(cur.id);
-      const next = cur.deps
-        .map((d) => this.tasks.get(d))
-        .find((t): t is Task => !!t && (t.status === "failed" || t.status === "blocked"));
-      if (!next) return cur;
-      cur = next;
-    }
-    return cur;
-  }
-
-  private blockStuckTasks(): void {
-    // Fixpoint: a failed dep chain T1→T2→T5 must block the whole chain in one
-    // pass, not one level per conductor turn.
-    for (let changed = true; changed; ) {
-      changed = false;
-      for (const t of this.taskList()) {
-        if (t.status !== "pending") continue;
-        const bad = t.deps.find((d) => {
-          const s = this.tasks.get(d)?.status;
-          return s === "failed" || s === "blocked";
-        });
-        if (!bad) continue;
-        // Carry the root cause so the conductor re-plans around the actual
-        // failure, not a chain of "dependency did not complete".
-        const root = this.rootFailure(bad);
-        const cause = root ? oneLine(root.feedback ?? root.error ?? "unknown failure", 160) : "";
-        t.status = "blocked";
-        t.error =
-          root && root.id !== bad
-            ? `dependency ${bad} did not complete (root cause ${root.id}: ${cause})`
-            : `dependency ${bad} did not complete${cause ? ` (${cause})` : ""}`;
-        t.endedAt = Date.now();
-        this.journal.append("task.status", { taskId: t.id, status: "blocked", attempt: t.attempt, reason: t.error });
-        this.settledSinceUpdate.push(t.id);
-        changed = true;
-      }
-    }
-  }
-
-  /** Tasks occupying a worker slot: running, not those awaiting verification. */
-  private activeWorkerCount(): number {
-    let n = 0;
-    for (const id of this.inflight.keys()) {
-      if (this.tasks.get(id)?.status === "running") n++;
-    }
-    return n;
-  }
-
-  private startReadyTasks(): void {
-    while (this.activeWorkerCount() < this.meta.options.maxWorkers && !this.finishing) {
-      const next = this.runnableTasks()[0];
-      if (!next) break;
-      next.status = "running";
-      next.startedAt = Date.now();
-      this.journal.append("task.status", { taskId: next.id, status: "running", attempt: next.attempt });
-      const p = this.runTaskPipeline(next).finally(() => this.inflight.delete(next.id));
-      this.inflight.set(next.id, p);
-    }
-  }
-
-  private drainSettled(): Task[] {
-    const ids = this.settledSinceUpdate.splice(0);
-    const seen = new Set<string>();
-    const out: Task[] = [];
-    for (const id of ids) {
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const t = this.tasks.get(id);
-      if (t) out.push(t);
-    }
-    return out;
-  }
+  private drainSettled(): Task[] { return this.scheduler.drainSettled(); }
 
   // ---------------------------------------------------------------- task pipeline
 
@@ -4671,10 +4861,11 @@ PROTOCOL
       codeCommands: this.repoProfile?.commands,
       addCheckpoint: task ? (summary) => this.recordCheckpoint(task, agentId, summary) : undefined,
       addNote: (text, key, kind, url) => {
-        this.notes.push({ taskId: task?.id, teamId: this.teamId, key, kind, text, url });
-        // A note that cites a URL is evidence: stage it on the task so it
-        // reaches the bibliography even if the agent forgets to repeat it in
-        // report(sources:[...]) — report-time intake merges, not overwrites.
+        // Delegate storage + eviction + journaling to the Blackboard.
+        this.blackboard.addNote({ taskId: task?.id, key, kind, text, url }, agentId);
+        // URL tracking stays in the executor (it's task-specific, not a
+        // blackboard concern): a note citing a URL is evidence that should
+        // reach the bibliography even if the agent forgets to report it.
         if (task && url && /^https?:\/\//.test(url)) {
           const canon = canonicalizeUrl(url);
           task.sources = task.sources ?? [];
@@ -4682,21 +4873,6 @@ PROTOCOL
             task.sources.push({ url: clip(url, 500), note: clip(text, 200) });
           }
         }
-        // Only the recent tail ever feeds digests; without a cap a multi-day
-        // run accumulates every note in memory. Decisions and conflicts are
-        // kept regardless. In-place splice: teams share this array by reference.
-        if (this.notes.length > 4000) {
-          const keep = (n: (typeof this.notes)[number]) => n.kind === "decision" || n.kind === "conflict";
-          const pinnedCount = this.notes.filter(keep).length;
-          let toDrop = this.notes.length - Math.max(pinnedCount, 4000);
-          for (let i = 0; i < this.notes.length && toDrop > 0; ) {
-            if (!keep(this.notes[i])) {
-              this.notes.splice(i, 1);
-              toDrop--;
-            } else i++;
-          }
-        }
-        this.journal.append("note.added", { taskId: task?.id, agentId, key, kind, url, text: clip(text, 1200) });
       },
       searchNotes: (q) => this.searchNotes(q),
       readReport: (taskId) => this.readReportText(taskId),
@@ -4766,7 +4942,7 @@ PROTOCOL
             this.finalizeTask(task, "failed", task.feedback || task.error || "not retried: run is winding down");
             return;
           }
-          if (task.attempt < this.cfg.verifyMaxAttempts) {
+          if (task.attempt < this.maxAttemptsFor(task)) {
             task.attempt++;
             task.status = "running";
             this.journal.append("task.status", {
@@ -4786,7 +4962,7 @@ PROTOCOL
           this.finalizeTask(task, "failed", "run cancelled");
           return;
         }
-        if (task.attempt < this.cfg.verifyMaxAttempts && !this.finishing && !this.budgetExceeded()) {
+        if (task.attempt < this.maxAttemptsFor(task) && !this.finishing && !this.budgetExceeded()) {
           task.attempt++;
           task.error = `${errMsg(e)}${task.lastToolError ? ` (last tool failure: ${task.lastToolError})` : ""}`;
           task.status = "running";
@@ -4799,17 +4975,49 @@ PROTOCOL
     }
   }
 
-  private resolveModel(tier?: Task["modelTier"]): string {
+  /** Effective max retry attempts for a task: per-task override or config default. */
+  private maxAttemptsFor(task: Task): number {
+    return task.maxAttempts ?? this.cfg.verifyMaxAttempts;
+  }
+
+  /**
+   * Estimated token cost for a task based on the average usage of settled tasks
+   * of the same role in this run. Returns undefined when no historical data
+   * exists (early in the run). Used for the task table so the conductor can
+   * prioritize when budget is tight.
+   */
+  private avgCostForRole(role: string): number | undefined {
+    const settled = this.taskList().filter(
+      (t) => t.status === "done" && t.usage && t.role === role
+    );
+    if (settled.length < 2) return undefined; // need at least 2 samples
+    const total = settled.reduce((s, t) => s + (t.usage!.promptTokens + t.usage!.completionTokens), 0);
+    return Math.round(total / settled.length);
+  }
+
+  /**
+   * Estimate the dollar cost of all pending/running tasks based on per-role
+   * historical averages (or a conservative default when no history exists).
+   * Used by the cost-approval gate to decide whether to pause for the operator.
+   */
+  private estimateWaveCost(): number {
+    const DEFAULT_TOKENS = 20_000; // conservative estimate when no history
+    const pending = this.taskList().filter((t) => t.status === "pending" || t.status === "running");
+    let totalTokens = 0;
+    for (const t of pending) {
+      const avg = this.avgCostForRole(t.role);
+      totalTokens += t.costEstimate ?? avg ?? DEFAULT_TOKENS;
+    }
+    // Rough cost: average $2/1M tokens across providers
+    return (totalTokens / 1_000_000) * 2;
+  }
+
+  private resolveModel(tier?: Task["modelTier"], role?: string): string {
+    // Per-role override wins over everything (the operator chose a specific
+    // model for this role — e.g. coder -> Claude, researcher -> DeepSeek).
+    if (role && this.cfg.modelForRole?.[role]) return this.cfg.modelForRole[role];
     if (tier === "cheap") return this.cfg.cheapModel || this.meta.options.model;
-    // Strong tier falls back to the conductor model (the more capable model the
-    // operator already configured), NOT the cheap worker model. Without this, an
-    // unset cfg.strongModel silently collapsed "strong" to the flash worker — so
-    // integration tasks, the diff-review critic, and gate-fix escalation all ran
-    // on the cheapest model. The conductor model is the right "capable" default.
     if (tier === "strong") return this.cfg.strongModel || this.meta.options.conductorModel || this.meta.options.model;
-    // Code mode, max-quality: craft should not be single-shot on the cheapest
-    // model. When the run is "exhaustive" the default worker tier is the capable
-    // model too; cheap stays reserved for tasks explicitly tagged mechanical.
     if (this.codeMode() && this.codeAmbition() === "exhaustive") {
       return this.cfg.strongModel || this.meta.options.conductorModel || this.meta.options.model;
     }
@@ -4856,26 +5064,30 @@ PROTOCOL
     // base (not HEAD~1, which is wrong for a no-commit attempt and undefined at root).
     const baseSha = ((await exec("git rev-parse HEAD 2>/dev/null", { cwd: this.sandbox.workdir, timeoutSec: 15, signal: this.ac.signal })).out ?? "").trim().split("\n")[0] || "HEAD";
     type Att = { i: number; wtPath: string; branch: string; report?: string; ok: boolean; score: number; summary: string; changed: number; committed: boolean };
-    const settled = await Promise.all(
-      Array.from({ length: n }, (_, i) => i).map(async (i): Promise<Att | null> => {
+    // Batch-create all N worktrees in one locked section, then run agents parallel.
+    const worktrees = await this.withGit(async () => {
+      const wts: { i: number; wtPath: string; branch: string }[] = [];
+      for (let i = 0; i < n; i++) {
         const branch = `swarm-ens/${task.id.toLowerCase()}-${i}-${rid("e")}`;
         const wtPath = `${this.sandbox.workdir.replace(/\/+$/, "")}-ens-${task.id}-${i}`;
-        // git worktree add/remove mutate shared .git state — serialize the plumbing
-        // through the git mutex; the agent run + gate (per-worktree) stay parallel.
-        const created = await this.withGit(() => gitAddWorktree(exec, this.sandbox.workdir, { path: wtPath, branch, signal: this.ac.signal }));
-        if (!created) return null;
+        const created = await gitAddWorktree(exec, this.sandbox.workdir, { path: wtPath, branch, signal: this.ac.signal });
+        if (created) wts.push({ i, wtPath, branch });
+      }
+      return wts;
+    });
+    const settled = await Promise.all(
+      worktrees.map(async (wt): Promise<Att | null> => {
         let report: string | undefined;
         try {
-          report = await this.runCodeAttempt(task, i, n, wtPath);
+          report = await this.runCodeAttempt(task, wt.i, n, wt.wtPath);
         } catch {
-          /* attempt crashed — it still gets scored (likely 0) and discarded */
+          /* attempt crashed */
         }
-        const sha = await this.withGit(() => gitCommitGreen(exec, wtPath, `ensemble ${task.id} attempt ${i}`, this.ac.signal));
-        const committed = Boolean(sha); // an attempt that changed nothing produced no commit
-        const gate = await this.runGateChecks(wtPath);
-        // Files this attempt actually changed vs the shared base (0 ⇒ no-op).
-        const changed = committed ? (await gitDiffSince(exec, wtPath, baseSha, this.ac.signal)).length : 0;
-        return { i, wtPath, branch, report, ok: gate.green, score: this.scoreGate(gate), summary: clip(gate.summary, 300), changed, committed };
+        const sha = await this.withGit(() => gitCommitGreen(exec, wt.wtPath, `ensemble ${task.id} attempt ${wt.i}`, this.ac.signal));
+        const committed = Boolean(sha);
+        const gate = await this.runGateChecks(wt.wtPath);
+        const changed = committed ? (await gitDiffSince(exec, wt.wtPath, baseSha, this.ac.signal)).length : 0;
+        return { i: wt.i, wtPath: wt.wtPath, branch: wt.branch, report, ok: gate.green, score: this.scoreGate(gate), summary: clip(gate.summary, 300), changed, committed };
       })
     );
     const attempts = settled.filter((a): a is Att => a !== null);
@@ -4897,7 +5109,10 @@ PROTOCOL
       return false;
     }
     const merged = await this.withGit(() => gitMergeWorktreeBranch(exec, this.sandbox.workdir, winner.branch, this.ac.signal));
-    for (const a of attempts) await this.withGit(() => gitRemoveWorktree(exec, this.sandbox.workdir, a.wtPath, a.branch, this.ac.signal));
+    // Batch-remove all worktrees in one locked section.
+    await this.withGit(async () => {
+      for (const a of attempts) await gitRemoveWorktree(exec, this.sandbox.workdir, a.wtPath, a.branch, this.ac.signal);
+    });
     this.journal.append("code.ensemble", {
       taskId: task.id,
       n,
@@ -4936,11 +5151,12 @@ PROTOCOL
       blackboard: "", // isolated attempt — no shared blackboard, like a forecast panelist
       operatorNotes: this.peekOperatorNotes(),
       dirListing: this.topListing(),
-      extraCraft: `${strategy}\nYou are isolated attempt ${idx + 1} of ${total} in your OWN private copy of the repo — implement the task fully and independently; another attempt may solve it differently and the best one wins.`,
+      extraCraft: `${strategy}\nYou are isolated attempt ${idx + 1} of ${total} in your OWN private copy of the repo — implement the task fully and independently; another attempt may solve it differently and the best one wins.` + (this.specTaskId ? this.specTestDigest() : ""),
       terminalName: "report",
       repoProfile: this.repoProfile,
       repoMap: this.repoMap,
       ownedFiles: task.ownedFiles,
+      recentChanges: this.recentChangesDigest(),
     });
     const timeoutMs = this.meta.options.taskTimeoutMs ?? 1_200_000;
     const deadline = withTimeout(this.ac.signal, timeoutMs);
@@ -4949,7 +5165,7 @@ PROTOCOL
       const outcome = await runAgent({
         cfg: this.cfg,
         agentId,
-        model: this.resolveModel(task.modelTier),
+        model: this.resolveModel(task.modelTier, task.role),
         thinking: this.meta.options.thinking,
         reasoningEffort: this.meta.options.reasoningEffort,
         system,
@@ -4990,7 +5206,7 @@ PROTOCOL
       // worktrees unavailable → fall through to a single normal worker
     }
     const agentId = rid("w");
-    const model = this.resolveModel(task.modelTier);
+    const model = this.resolveModel(task.modelTier, task.role);
     task.agentIds.push(agentId);
     task.lastToolError = undefined; // diagnostics are per-attempt
     const dirListing = this.topListing();
@@ -5019,6 +5235,7 @@ PROTOCOL
       repoProfile: this.codeMode() ? this.repoProfile : undefined,
       repoMap: this.codeMode() ? this.repoMap : undefined,
       ownedFiles: this.codeMode() ? task.ownedFiles : undefined,
+      recentChanges: this.codeMode() && !isForecaster ? this.recentChangesDigest() : undefined,
     });
     const workerCtx = (signal: AbortSignal): ToolCtx =>
       isForecaster
@@ -5112,14 +5329,14 @@ PROTOCOL
       // shrinking the panel.
       const gate = taskQ ? validateForecastAnalytics(f, taskQ.kind) : null;
       if (gate) {
-        if (task.attempt < this.cfg.verifyMaxAttempts && !this.finishing && !this.budgetExceeded()) {
+        if (task.attempt < this.maxAttemptsFor(task) && !this.finishing && !this.budgetExceeded()) {
           task.feedback = gate;
           this.journal.append("verify.result", { taskId: task.id, pass: false, feedback: gate, mechanical: true });
           return "retry";
         }
         this.journal.append("log", {
           level: "warn",
-          msg: `${task.id}: forecast accepted without full analytical grounding (${task.attempt >= this.cfg.verifyMaxAttempts ? "attempt limit reached" : "run is winding down"})`,
+          msg: `${task.id}: forecast accepted without full analytical grounding (${task.attempt >= this.maxAttemptsFor(task) ? "attempt limit reached" : "run is winding down"})`,
         });
       }
       task.forecast = f;
@@ -5292,8 +5509,12 @@ PROTOCOL
     // green-gate = 0); otherwise a later sole-task commit or the gate captures it.
     if (this.inflight.size > 1) return;
     try {
+      // Stage only the task's owned files when available (precise per-task
+      // commits); gate/ensemble commits pass no files (git add -A).
+      const task = taskId ? this.tasks.get(taskId) : undefined;
+      const files = task?.ownedFiles;
       const sha = await this.withGit(() =>
-        gitCommitGreen(this.sandbox.exec.bind(this.sandbox), this.sandbox.workdir, message, this.ac.signal)
+        gitCommitGreen(this.sandbox.exec.bind(this.sandbox), this.sandbox.workdir, message, this.ac.signal, files)
       );
       if (sha) {
         this.resumeResetSha = sha;
@@ -5488,15 +5709,15 @@ PROTOCOL
     task.status = status;
     task.endedAt = Date.now();
     if (reason && status !== "done") task.error = reason;
-    // A settled task holds no file claims — release them so the digest and
-    // search_notes don't accumulate dead claims on long runs. In-place splice:
-    // teams share this array by reference.
-    for (let i = this.notes.length - 1; i >= 0; i--) {
-      const n = this.notes[i];
-      if ((n.kind === "claim" || n.kind === "lock") && n.taskId === task.id && n.teamId === this.teamId) this.notes.splice(i, 1);
-    }
+    // Release claims/locks held by the settled task.
+    this.blackboard.releaseClaims(task.id, this.teamId);
     this.journal.append("task.status", { taskId: task.id, status, attempt: task.attempt, reason });
-    this.settledSinceUpdate.push(task.id);
+    this.scheduler.settledSinceUpdate.push(task.id);
+    if (status === "done") {
+      for (const depId of this.scheduler.dependents.get(task.id) ?? []) {
+        this.pushReady(depId);
+      }
+    }
     this.maybeSnapshot();
   }
 
@@ -5540,6 +5761,9 @@ PROTOCOL
         const rel = `progress-report-${n}.md`;
         fs.writeFileSync(path.join(this.runDirPath, "artifacts", rel), res.content, "utf8");
         this.journal.append("log", { level: "info", msg: `progress snapshot written: artifacts/${rel}` });
+        // Emit a structured event so the UI can surface a live "preliminary
+        // results" panel without polling the artifacts directory.
+        this.journal.append("run.snapshot", { n, artifact: rel, summary: clip(res.content, 500) });
         // Interim memory: a multi-day run that dies before synthesis still
         // leaves the next swarm in this workspace something to build on.
         if (!this.meta.sandbox) {
@@ -5559,6 +5783,48 @@ PROTOCOL
       .finally(() => {
         this.snapshotInflight = false;
       });
+  }
+
+  /**
+   * A compact digest of the spec-test author's output, injected into ensemble
+   * attempts so even if the worktree is stale (the spec tests are in the main
+   * worktree but not in the branch HEAD), the attempt still knows what tests
+   * it needs to pass. Falls back to the task report if the spec task settled.
+   */
+  private specTestDigest(): string {
+    if (!this.specTaskId) return "";
+    const spec = this.tasks.get(this.specTaskId);
+    if (!spec || spec.status !== "done") return "";
+    const tests = spec.filesTouched?.length
+      ? `\nSPEC TEST FILES: ${spec.filesTouched.join(", ")}`
+      : "";
+    const summary = spec.report ? `\nSPEC TEST SUMMARY: ${oneLine(spec.report, 300)}` : "";
+    return tests || summary ? `\n--- TDD SPEC CONTEXT (from ${this.specTaskId}) ---${tests}${summary}\nMake your implementation pass these tests.` : "";
+  }
+
+  /**
+   * A one-line-per-task digest of recent file changes from settled tasks in
+   * this run. Gives code workers diff-aware context — they know what prior
+   * tasks changed without reading the full reports. Only includes tasks with
+   * filesTouched; capped at 10 most recent.
+   */
+  /**
+   * Heuristic: does this question concern finance/economics? Used to default
+   * to a t-copula (fat tails) for generic finance questions without a domain pack.
+   */
+  private isFinanceQuestion(q: ForecastQuestion): boolean {
+    return /\b(stock|price|market|gdp|inflation|interest rate|fed rate|bond|yield|recession|crash|bubble|deficit|debt|currency|forex|crypto|bitcoin|ethereum|s&p|nasdaq|dow jones|portfolio|fund|deriv|option|future|commodity|oil|gold|silver|housing|real estate|unemployment|cpi|ppi|wage)\b/i.test(q.text);
+  }
+
+  private recentChangesDigest(): string | undefined {
+    if (!this.codeMode()) return undefined;
+    const settled = this.taskList()
+      .filter((t) => t.status === "done" && t.filesTouched?.length)
+      .slice(-10);
+    if (!settled.length) return undefined;
+    return settled
+      .map((t) => `- ${t.id}: ${t.filesTouched!.join(", ")} — ${oneLine(t.report ?? "", 100)}`)
+      .join("\n");
   }
 
   private topListing(): string {
@@ -5652,7 +5918,13 @@ PROTOCOL
         if (!ok && trackErrorsOn) trackErrorsOn.lastToolError = `${name}: ${oneLine(summary, 200)}`;
         this.journal.append("tool.result", { agentId, taskId, callId, name, ok, summary, ...(urls ? { urls } : {}) });
       },
-      onUsage: this.onUsage,
+      onUsage: (model: string, usage: Usage) => {
+        this.onUsage(model, usage);
+        const task = trackErrorsOn ?? this.tasks.get(taskId) ?? undefined;
+        if (task) {
+          task.usage = addUsage(task.usage ?? { ...ZERO_USAGE }, usage);
+        }
+      },
       onLog: (level: "info" | "warn" | "error", msg: string) => {
         this.journal.append("log", { level, msg });
       },
@@ -5680,6 +5952,14 @@ PROTOCOL
       } else if (msg.kind === "note" && msg.text) {
         this.operatorQueue.push(msg.text);
         this.journal.append("operator.note", { text: msg.text });
+      } else if (msg.kind === "pause") {
+        this.paused = true;
+        this.journal.append("operator.note", { text: "⏸️ Pause requested by operator — inflight tasks will drain, then the run suspends." });
+      } else if (msg.kind === "resume") {
+        if (this.paused) {
+          this.paused = false;
+          this.journal.append("operator.note", { text: "▶️ Resumed by operator." });
+        }
       }
     }
   }
@@ -5728,8 +6008,41 @@ PROTOCOL
       htmlPath = undefined;
       this.journal.append("log", { level: "warn", msg: `final-report.html render failed: ${errMsg(e)}` });
     }
+    // Machine-readable JSON sidecar: structured results for CI integration and
+    // programmatic post-processing. Best-effort — a serialization failure must
+    // never block run finalization.
+    let jsonPath: string | undefined;
+    try {
+      jsonPath = path.join(this.runDirPath, "artifacts", "final-report.json");
+      const tasks = this.taskList();
+      const sidecar = {
+        runId: this.meta.id,
+        mission: this.meta.mission,
+        status,
+        reason,
+        finishedAt: Date.now(),
+        model: this.meta.options.model,
+        summary,
+        usage: { totalTokens: this.spentTokens, cost: this.cost },
+        tasks: tasks.map((t) => ({
+          id: t.id, title: t.title, role: t.role, status: t.status,
+          ...(t.report ? { report: t.report } : {}),
+          ...(t.error ? { error: t.error } : {}),
+          ...(t.artifacts.length ? { artifacts: t.artifacts } : {}),
+          ...(t.filesTouched?.length ? { filesTouched: t.filesTouched } : {}),
+          ...(t.sources?.length ? { sources: t.sources } : {}),
+          ...(t.usage ? { usage: t.usage } : {}),
+        })),
+        artifacts: this.listArtifacts(),
+        ...(this.aggregates.size ? { forecasts: [...this.aggregates.entries()].map(([id, agg]) => ({ questionId: id, aggregate: agg })) } : {}),
+      };
+      fs.writeFileSync(jsonPath, JSON.stringify(sidecar, null, 2), "utf8");
+    } catch (e) {
+      jsonPath = undefined;
+      this.journal.append("log", { level: "warn", msg: `final-report.json write failed: ${errMsg(e)}` });
+    }
     this.setStatus(status, reason);
-    this.journal.append("run.final", { summary, reportPath, htmlPath, reason, status });
+    this.journal.append("run.final", { summary, reportPath, htmlPath, jsonPath, reason, status });
     await this.journal.flush();
   }
 
@@ -5822,7 +6135,7 @@ PROTOCOL
         terminal: [SUBMIT_FINAL_TOOL],
         maxSteps: 24,
         maxTokensOut: 32000,
-        signal: new AbortController().signal, // synthesis should finish even if run was cancelled
+        signal: AbortSignal.timeout(600_000),
         ctx: this.makeToolCtx(agentId, null),
         hooks: this.agentHooks(agentId, ""),
       });
@@ -5858,7 +6171,7 @@ PROTOCOL
       this.cfg.verification === "strict" || (this.cfg.verification === "normal" && tasks.length >= 5);
     if (checkFaithfulness && reportMarkdown.trim() && tasks.length) {
       try {
-        const res = await chat(this.cfg, {
+        const res = await this.chatClient(this.cfg, {
           model: this.meta.options.conductorModel,
           messages: [
             {
@@ -5873,7 +6186,7 @@ PROTOCOL
           ],
           thinking: false,
           maxTokens: 2048,
-          signal: new AbortController().signal,
+          signal: AbortSignal.timeout(120_000),
         });
         this.onUsage(this.meta.options.conductorModel, res.usage);
         const check = (res.content || "").trim();
@@ -5955,7 +6268,7 @@ PROTOCOL
         const ids = group.map((t) => t.id).join(", ");
         const raw = group.map(reportBlock).join("\n\n");
         try {
-          const res = await chat(this.cfg, {
+          const res = await this.chatClient(this.cfg, {
             model,
             priority: "high",
             messages: [
@@ -5966,7 +6279,7 @@ PROTOCOL
             ],
             thinking: false,
             maxTokens: 2000,
-            signal: new AbortController().signal,
+            signal: AbortSignal.timeout(120_000),
           });
           this.onUsage(model, res.usage);
           const text = (res.content || "").trim();
@@ -6059,11 +6372,11 @@ function codeEnsembleN(spec: TaskSpec, cap: number): number | undefined {
   return Math.min(Math.max(2, Math.round(n)), Math.max(2, cap));
 }
 
-function safeArgs(s: string): Record<string, unknown> {
+function safeArgs(s: string): Record<string, unknown> | undefined {
   try {
     const v = JSON.parse(s);
-    return v && typeof v === "object" ? v : {};
+    return v && typeof v === "object" ? v : undefined;
   } catch {
-    return {};
+    return undefined;
   }
 }

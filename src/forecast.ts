@@ -937,8 +937,28 @@ export const MIN_RECALIBRATION_N = 40;
  * uncorrectable; the identity-regularizer keeps small samples from wandering
  * down there without evidence. Callers gate on their own minimum BEFORE calling.
  */
-function fitLogisticRecal(pts: { p: number; outcome: 0 | 1 }[], n: number): Recalibration {
-  const gamma = 2 / pts.length;
+
+/** Exponential time-decay weight for a resolved ledger entry: w = exp(-dt/halfLife). Entries resolved
+ * recently carry more weight than old ones, so a method that was well-calibrated in 2024 but degraded
+ * in 2026 (model change, data drift) is corrected by the recent record. halfLife defaults to 180 days. */
+const TIME_DECAY_HALFLIFE_MS = 180 * 86_400_000;
+export function timeWeight(entry: LedgerEntry, now = Date.now()): number {
+  if (!entry.resolution) return 0;
+  const rt = entry.resolution.t;
+  // Uninitialized or zero timestamps (test data, legacy entries) get full weight.
+  if (!rt || rt < 1000) return 1;
+  const dt = now - rt;
+  if (dt < 0) return 1; // future resolution (clock skew) — full weight
+  const w = Math.exp(-dt / TIME_DECAY_HALFLIFE_MS);
+  // Floor at 0.01 so very old entries still contribute a small signal rather
+  // than being completely zeroed out (100+ year old data is unrealistic, but
+  // a floor prevents division-by-zero when all entries are old).
+  return Math.max(w, 0.01);
+}
+
+function fitLogisticRecal(pts: { p: number; outcome: 0 | 1; w?: number }[], n: number): Recalibration {
+  const totalW = pts.reduce((s, pt) => s + (pt.w ?? 1), 0) || pts.length;
+  const gamma = 2 / totalW;
   let best: Recalibration = { a: 1, b: 0, n };
   let bestLoss = Infinity;
   for (let ai = 0; ai <= 38; ai++) {
@@ -947,10 +967,11 @@ function fitLogisticRecal(pts: { p: number; outcome: 0 | 1 }[], n: number): Reca
       const b = bi / 10;
       let sum = 0;
       for (const pt of pts) {
+        const w = pt.w ?? 1;
         const odds = Math.exp(a * Math.log(pt.p / (1 - pt.p)) + b);
-        sum += -logScore(clampProb(odds / (1 + odds)), pt.outcome);
+        sum += w * -logScore(clampProb(odds / (1 + odds)), pt.outcome);
       }
-      const loss = sum / pts.length + gamma * ((a - 1) * (a - 1) + b * b);
+      const loss = sum / totalW + gamma * ((a - 1) * (a - 1) + b * b);
       if (loss < bestLoss - 1e-12) {
         bestLoss = loss;
         best = { a: Number(a.toFixed(2)), b: Number(b.toFixed(2)), n };
@@ -969,7 +990,7 @@ function fitLogisticRecal(pts: { p: number; outcome: 0 | 1 }[], n: number): Reca
  */
 export function fitRecalibration(entries = loadLedger(), domain?: DomainId): Recalibration | null {
   entries = scopeToDomain(entries, domain, MIN_RECALIBRATION_N);
-  const pts: { p: number; outcome: 0 | 1 }[] = [];
+  const pts: { p: number; outcome: 0 | 1; w?: number }[] = [];
   for (const e of entries) {
     if (e.question.kind !== "binary" || !e.resolution) continue;
     const o = e.resolution.outcome;
@@ -977,7 +998,7 @@ export function fitRecalibration(entries = loadLedger(), domain?: DomainId): Rec
     const c = e.aggregate.components;
     const p = c?.blended ?? c?.extremized ?? e.aggregate.probability;
     if (typeof p !== "number" || !Number.isFinite(p)) continue;
-    pts.push({ p: clampProb(p), outcome: o });
+    pts.push({ p: clampProb(p), outcome: o, w: timeWeight(e) });
   }
   if (pts.length < MIN_RECALIBRATION_N) return null;
   return fitLogisticRecal(pts, pts.length);
@@ -1006,7 +1027,7 @@ export const MIN_MC_RECALIBRATION_N = 30;
  */
 export function fitMcRecalibration(entries = loadLedger(), domain?: DomainId): Recalibration | null {
   entries = scopeToDomain(entries, domain, MIN_MC_RECALIBRATION_N);
-  const pts: { p: number; outcome: 0 | 1 }[] = [];
+  const pts: { p: number; outcome: 0 | 1; w?: number }[] = [];
   let questions = 0;
   for (const e of entries) {
     if (e.question.kind !== "mc" || !e.resolution) continue;
@@ -1021,7 +1042,7 @@ export function fitMcRecalibration(entries = loadLedger(), domain?: DomainId): R
     for (const opt of options) {
       const p = probs[opt];
       if (typeof p !== "number" || !Number.isFinite(p)) continue;
-      pts.push({ p: clampProb(p), outcome: opt === realized ? 1 : 0 });
+      pts.push({ p: clampProb(p), outcome: opt === realized ? 1 : 0, w: timeWeight(e) });
     }
   }
   if (questions < MIN_MC_RECALIBRATION_N || pts.length < MIN_MC_RECALIBRATION_N) return null;
@@ -2164,17 +2185,15 @@ export interface CalibrationStats {
 }
 
 /** Binary entries resolved to a hard 0/1 (voids and numerics don't calibrate a probability). */
-function scoreable(entries: LedgerEntry[]): { p: number; outcome: 0 | 1; panel: LedgerPanelist[]; overlap: number }[] {
-  const out: { p: number; outcome: 0 | 1; panel: LedgerPanelist[]; overlap: number }[] = [];
+function scoreable(entries: LedgerEntry[]): { p: number; outcome: 0 | 1; panel: LedgerPanelist[]; overlap: number; entry: LedgerEntry }[] {
+  const out: { p: number; outcome: 0 | 1; panel: LedgerPanelist[]; overlap: number; entry: LedgerEntry }[] = [];
   for (const e of entries) {
     if (e.question.kind !== "binary" || !e.resolution) continue;
     const o = e.resolution.outcome;
     if (o !== 0 && o !== 1) continue;
     const p = e.aggregate.probability;
     if (typeof p !== "number" || !Number.isFinite(p)) continue;
-    // Carry the evidence overlap so a learner can replay the SERVED estimator
-    // (scaleK(k, overlap)) instead of the raw one — train/serve must match.
-    out.push({ p, outcome: o, panel: e.panel, overlap: e.evidenceOverlap ?? e.aggregate.evidenceOverlap ?? 0 });
+    out.push({ p, outcome: o, panel: e.panel, overlap: e.evidenceOverlap ?? e.aggregate.evidenceOverlap ?? 0, entry: e });
   }
   return out;
 }
@@ -2530,19 +2549,32 @@ function chooseExtremizeKRaw(entries: LedgerEntry[], fallback: number): ScalarFi
   // the live path applies methodWeights(ledger) where the new question isn't yet
   // in the ledger, so the serve side has no leakage.
   const mw = methodWeights(entries);
-  const prepared = scoreable(entries)
-    .map((s) => {
+  const scored = scoreable(entries);
+  const prepared = scored
+    .map((s, idx) => {
       const kept = s.panel.filter((m) => typeof m.probability === "number" && Number.isFinite(m.probability));
-      return { probs: kept.map((m) => m.probability as number), weights: kept.map((m) => mw[m.method] ?? 1), overlap: s.overlap, outcome: s.outcome };
+      return { probs: kept.map((m) => m.probability as number), weights: kept.map((m) => mw[m.method] ?? 1), overlap: s.overlap, outcome: s.outcome, entry: scored[idx].entry };
     })
     .filter((s) => s.probs.length >= 2);
   if (prepared.length < MIN_ADAPTIVE_N) return { value: fallback, learned: false, n: prepared.length };
   const meanBrier = (k: number): number => {
     let sum = 0;
-    for (const s of prepared) sum += brierScore(aggregateBinary(s.probs, scaleK(k, s.overlap), s.weights).probability!, s.outcome);
-    return sum / prepared.length;
+    let wsum = 0;
+    for (const s of prepared) {
+      const w = timeWeight(s.entry);
+      sum += w * brierScore(aggregateBinary(s.probs, scaleK(k, s.overlap), s.weights).probability!, s.outcome);
+      wsum += w;
+    }
+    return wsum > 0 ? sum / wsum : sum / prepared.length;
   };
-  return { value: minimize1D(meanBrier, K_MIN, K_MAX), learned: true, n: prepared.length };
+  const fitted = minimize1D(meanBrier, K_MIN, K_MAX);
+  // Bayesian shrinkage: blend the fitted k toward the fallback (prior) with
+  // weight n / (n + priorStrength). This prevents a small-sample fluke from
+  // dominating — 20 resolved forecasts carry less trust than 200.
+  const PRIOR_STRENGTH = 30;
+  const shrink = prepared.length / (prepared.length + PRIOR_STRENGTH);
+  const shrunkK = shrink * fitted + (1 - shrink) * fallback;
+  return { value: Number(shrunkK.toFixed(2)), learned: true, n: prepared.length };
 }
 
 /** mc resolved entries with a hard option outcome and ≥2 panel ballots — the mc analogue of scoreable. */

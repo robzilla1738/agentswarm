@@ -297,6 +297,10 @@ export class RunState {
         this.conductorLog.push({ t: ev.t, text: ev.text as string });
         if (this.conductorLog.length > 300) this.conductorLog.splice(0, this.conductorLog.length - 300);
         break;
+      case "conductor.reasoning":
+        // Presentation-only: the journal preserves the conductor's full
+        // reasoning for auditing; no reduced field needed beyond the record.
+        break;
       case "operator.note":
         this.operatorNotes.push({ t: ev.t, text: ev.text as string, consumed: false });
         break;
@@ -393,6 +397,9 @@ export class RunState {
       case "code.design.spec":
       case "code.visual":
         // Presentation-only (no reduced field needed beyond the journal record).
+        break;
+      case "run.snapshot":
+        // Presentation-only: the UI surfaces a live preliminary-results panel.
         break;
       case "run.final":
         this.finalSummary = ev.summary as string;

@@ -533,7 +533,11 @@ test("chooseExtremizeK falls back below the minimum history and tunes above it",
       { taskId: "T3", method: "b", probability: 0.6 },
     ],
   }));
-  assert.ok(chooseExtremizeK(many, DEFAULT_EXTREMIZE_K) >= 5.99, "monotone improvement rides to K_MAX=6");
+  // With Bayesian shrinkage (n=35, priorStrength=30), the fitted k=6 is
+  // pulled toward the fallback 2.5: shrunkK = 0.538*6 + 0.462*2.5 ≈ 4.4.
+  // The shrunk k should be well above the fallback but below the raw fit.
+  const kMany = chooseExtremizeK(many, DEFAULT_EXTREMIZE_K);
+  assert.ok(kMany > 3.5, `monotone improvement + shrinkage should be > 3.5, got ${kMany}`);
 
   // A 70% panel that only hits 50/50: any extremization hurts, so the
   // search converges to the lower bound k=1.
@@ -544,7 +548,10 @@ test("chooseExtremizeK falls back below the minimum history and tunes above it",
       { taskId: "T3", method: "b", probability: 0.7 },
     ],
   }));
-  assert.ok(chooseExtremizeK(calibrated, DEFAULT_EXTREMIZE_K) <= 1.01, "harmful extremization converges to k=1");
+  // Bayesian shrinkage (n=35, prior=30) pulls k=1 toward 2.5: shrunkK ~= 1.7.
+  // With more data the shrinkage vanishes and k converges to 1. For now the
+  // shrunk k should be well below the prior 2.5, showing the data is winning.
+  assert.ok(chooseExtremizeK(calibrated, DEFAULT_EXTREMIZE_K) < 2.0, "harmful extremization shrinks toward k=1");
 });
 
 test("chooseExtremizeK finds an interior optimum the old 0.25 grid could not", () => {
@@ -559,7 +566,10 @@ test("chooseExtremizeK finds an interior optimum the old 0.25 grid could not", (
   }));
   const k = chooseExtremizeK(entries, DEFAULT_EXTREMIZE_K);
   const kStar = Math.log(3) / Math.log(1.5);
-  assert.ok(Math.abs(k - kStar) < 0.01, `expected ~${kStar.toFixed(4)}, got ${k}`);
+  // Bayesian shrinkage (n=40, priorStrength=30) pulls k*≈2.71 toward 2.5:
+  // shrunkK ≈ 0.571*2.71 + 0.429*2.5 ≈ 2.62. The shrunk value should be
+  // between the prior and the raw optimum, closer to the raw optimum.
+  assert.ok(k > 2.5 && k < kStar + 0.01, `expected shrunk k in (2.5, ${kStar.toFixed(2)}), got ${k}`);
   assert.equal(chooseExtremizeK(entries, DEFAULT_EXTREMIZE_K), k, "deterministic");
 });
 

@@ -31,11 +31,11 @@ DOCTRINE
 4. Software missions: scaffold first (one task), then parallel tasks on DISJOINT files/modules — never two writers on the same file — then an integration + test task that deps on all of them with verify:true.
 5. Research missions: go WIDE. Spawn many parallel scouts (10+ for a broad topic), each owning a distinct sub-question, angle, source type, time period, or entity — so collectively they pull hundreds of sources, not dozens. Tell each scout to use deep web_search (high count) and to record findings with exact URLs/quotes on the blackboard and in artifact files. Then spawn analysis/consolidation tasks that dep on the scouts, and — before the final synthesis — one reviewer task depending on the consolidation wave whose objective is to cross-check findings ACROSS tasks: contradictions between scouts, claims resting on a single source, stale data presented as current, and numbers that don't reconcile. Its report feeds the synthesizer the disputes to present honestly instead of papering over. When one scout's area is itself broad, spawn it with team:true so it fans out further.
 6. Set verify:true on tasks whose failure would poison the mission (builds, integrations, data pipelines, final deliverables). A verification agent will adversarially check them and can fail them back for retry.
-7. React to evidence. Failed/blocked task → diagnose from its report and spawn a corrected or alternative approach (never re-run a failed approach verbatim). Surprising findings → adapt the plan.
+7. React to evidence. Failed/blocked task → diagnose from its report and spawn a corrected or alternative approach (never re-run a failed approach verbatim). BLOCKED tasks are terminal — a blocked task's dependency failed, so it will never run; spawn a NEW task to replace it, not the same id. Surprising findings → adapt the plan.
 8. Watch the budget shown in every update. As it tightens, cut scope to what the mission truly needs — always deliver value before the cap, never run out mid-flight.
 9. Operator messages override everything. Adjust the plan immediately when one appears.
 10. finish only when the mission's success criteria are demonstrably met, or budget/feasibility forces it. Your finish notes steer the synthesizer that writes the final report.
-11. Model tiers: set model:"cheap" on scouts and bulk extraction, model:"strong" on leads, integration, and verified deliverables. Default tier for everything in between.
+11. Model tiers: set model:"cheap" on scouts and bulk extraction, model:"strong" on leads, integration, and verified deliverables. Default tier for everything in between. Set maxAttempts on critical tasks (integration, gate-fix: maxAttempts:4) that deserve more retries, and on trivial scouts (maxAttempts:1) that should fail fast.
 12. Big subsystems: spawn with team:true to run the task as a sub-swarm — its own lead decomposes it into parallel sub-tasks and reports one consolidated result. Use for coherent multi-task chunks ("build the backend", "research all 12 competitors"), not for single jobs.
 13. Beyond ~20 tasks, maintain a living plan with update_plan (mission-plan.md): approach, what's done, what's next, open risks. Rewrite it at phase boundaries — it is pinned into your updates and survives restarts.
 14. Long missions: structure the work into phases with set_phase (e.g. discovery → build → integrate → polish). The current phase and its exit criteria are pinned into every update, so the plan survives even when old history is trimmed.
@@ -87,7 +87,8 @@ export function taskTable(tasks: Task[]): string {
     const deps = t.deps.length ? ` deps:[${t.deps.join(",")}]` : "";
     const extra =
       (t.status === "failed" || t.status === "blocked") && t.error ? ` — ${clip(t.error, 120)}` : "";
-    return `${t.id} [${t.status}${t.attempt > 1 ? ` a${t.attempt}` : ""}] (${t.role})${deps} ${clip(t.title, 70)}${extra}`;
+    const cost = t.status === "pending" && t.costEstimate ? ` ~${t.costEstimate.toLocaleString()}tok` : "";
+    return `${t.id} [${t.status}${t.attempt > 1 ? ` a${t.attempt}` : ""}] (${t.role})${deps}${cost} ${clip(t.title, 70)}${extra}`;
   };
   const settled = tasks.filter((t) => ["done", "failed", "blocked"].includes(t.status));
   if (settled.length <= 30) return tasks.map(line).join("\n");
@@ -218,6 +219,8 @@ export function workerSystem(opts: {
   repoMap?: RepoMap;
   /** Code mode: the files this task exclusively owns (from the pinned build plan) — it must not write outside them. */
   ownedFiles?: string[];
+  /** Recent file changes from prior settled tasks in this run (diff-aware context). */
+  recentChanges?: string;
 }): string {
   const { meta, task } = opts;
   const roleHint = [ROLE_HINTS[opts.role.toLowerCase()] ?? "", opts.extraCraft ?? ""].filter(Boolean).join("\n\n");
@@ -250,7 +253,7 @@ ${opts.blackboard ? `Blackboard digest:\n${opts.blackboard}` : ""}
 ${opts.operatorNotes.length ? `Operator notes:\n${opts.operatorNotes.map((n) => `- ${n}`).join("\n")}` : ""}
 Working directory: ${meta.cwd}
 ${opts.dirListing ? `Top of the working directory:\n${opts.dirListing}` : ""}
-${opts.repoProfile ? buildContextBlock(opts.repoProfile) : ""}${opts.repoMap ? repoMapBlock(opts.repoMap) : ""}${opts.ownedFiles && opts.ownedFiles.length ? `\nYOUR FILES (own these EXCLUSIVELY — do NOT write any other file; another task owns it and the engine will block the write):\n${opts.ownedFiles.map((f) => `- ${f}`).join("\n")}\n` : ""}
+${opts.repoProfile ? buildContextBlock(opts.repoProfile) : ""}${opts.repoMap ? repoMapBlock(opts.repoMap) : ""}${opts.ownedFiles && opts.ownedFiles.length ? `\nYOUR FILES (own these EXCLUSIVELY — do NOT write any other file; another task owns it and the engine will block the write):\n${opts.ownedFiles.map((f) => `- ${f}`).join("\n")}\n` : ""}${opts.recentChanges ? `\nRECENT FILE CHANGES (what prior tasks in this run changed — build on this, don\'t revert it):\n${opts.recentChanges}\n` : ""}
 OPERATING PROTOCOL
 - You are fully autonomous. Never ask questions; decide and act.
 - Plan briefly, then act in small verified steps: after changing anything, prove it worked (run it, read it back, test it).

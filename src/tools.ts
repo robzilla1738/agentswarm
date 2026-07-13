@@ -22,7 +22,7 @@ import {
 } from "./datatools";
 import { renderDocHtml } from "./report";
 import { mergeCandidates } from "./searchcore";
-import { ensureDir, errMsg, escapeHtml, pathInside, truncateMiddle } from "./util";
+import { ensureDir, errMsg, escapeHtml, LruCache, pathInside, truncateMiddle } from "./util";
 import { arxivSearch, crossrefSearch, fetchUrl, looksBiomedical, pubmedSearch, semanticScholarSearch, webSearch } from "./webtools";
 
 export interface ToolCtx {
@@ -61,7 +61,7 @@ export interface ToolCtx {
    * Promises are cached (not results) so concurrent identical requests
    * coalesce into one network call; failures are evicted so they retry.
    */
-  webCache?: Map<string, Promise<string>>;
+  webCache?: LruCache<string, Promise<string>>;
   /** Code mode: the repo's detected build/test/typecheck/lint commands (run_check uses these). */
   codeCommands?: CodeCommands;
 }
@@ -88,6 +88,12 @@ export interface ToolDef {
 }
 
 // ---------- safety ----------
+// safeMode is an ADVISORY GUARDRAIL, not a security sandbox. It blocks the
+// most obviously destructive commands at the string level, but cannot stop a
+// determined agent from bypassing it (e.g. `python -c "import os; os.system(...)"`,
+// `echo base64 | base64 -d | sh`, `eval`). Real isolation comes from the sandbox
+// runtime (docker, E2B, Modal, Vercel) or OS-level permissions. On host mode,
+// the operator's filesystem permissions are the actual boundary.
 
 const DANGEROUS: { re: RegExp; why: string }[] = [
   { re: /\bsudo\b/, why: "sudo is not allowed" },
@@ -144,19 +150,61 @@ function realBase(base: string): string {
   }
 }
 
-function resolveWrite(p: string, ctx: ToolCtx): string {
+async function resolveWrite(p: string, ctx: ToolCtx): Promise<string> {
   const abs = path.resolve(ctx.workdir, p);
-  // Remote sandboxes own their filesystem — host-side realpath is meaningless there.
-  const real = ctx.sandbox.localFs ? realDestination(abs) : abs;
-  const ok =
-    pathInside(realBase(ctx.workdir), real) ||
-    pathInside(realBase(ctx.runDirPath), real) ||
-    !ctx.cfg.safeMode;
-  if (!ok) {
-    throw new Error(
-      `safeMode: writes are restricted to the working directory (${ctx.workdir}). ` +
-        `Use a relative path, or save deliverables with save_artifact.`
-    );
+
+  if (ctx.sandbox.localFs) {
+    // Host or docker bind-mount: use host-side realpath to prevent symlink
+    // escapes. Writes may land in the workdir or the run's artifacts dir.
+    const real = realDestination(abs);
+    const ok =
+      pathInside(realBase(ctx.workdir), real) ||
+      pathInside(realBase(ctx.runDirPath), real) ||
+      !ctx.cfg.safeMode;
+    if (!ok) {
+      throw new Error(
+        `safeMode: writes are restricted to the working directory (${ctx.workdir}). ` +
+          `Use a relative path, or save deliverables with save_artifact.`
+      );
+    }
+    return abs;
+  }
+
+  // Remote sandbox (E2B / Modal / Vercel): host-side realpath is meaningless.
+  // Confinement is enforced in two layers:
+  //   1. Lexical: the resolved path must be inside the workdir (catches ../
+  //      traversal). The runDirPath is a HOST path the agent cannot reach.
+  //   2. Sandbox-side realpath: resolve symlinks inside the sandbox to prevent
+  //      a symlink in the workdir pointing outside it (e.g. `ln -s /etc/passwd
+  //      workspace/evil` then `write_file("evil", ...)`). This is the remote
+  //      analog of realDestination — without it, safeMode is advisory on
+  //      remote sandboxes.
+  if (ctx.cfg.safeMode) {
+    if (!pathInside(ctx.workdir, abs)) {
+      throw new Error(
+        `safeMode: writes are restricted to the working directory (${ctx.workdir}). ` +
+          `Use a relative path, or save deliverables with save_artifact.`
+      );
+    }
+    try {
+      const r = await ctx.sandbox.exec(
+        `realpath ${shq(abs)} 2>/dev/null || echo ${shq(abs)}`,
+        { cwd: ctx.workdir, timeoutSec: 10, signal: ctx.signal }
+      );
+      const resolved = (r.out || "").trim().split("\n")[0] || abs;
+      if (!pathInside(ctx.workdir, resolved)) {
+        throw new Error(
+          `safeMode: write target resolves outside the working directory via ` +
+            `symlink (${resolved}). Remove the symlink or write to a file ` +
+            `inside the working directory.`
+        );
+      }
+    } catch (e) {
+      // Re-throw safeMode violations; a realpath failure (command not found,
+      // timeout) is inconclusive — the lexical check already passed, and the
+      // sandbox's OS-level permissions are the fallback.
+      if (e instanceof Error && e.message.includes("safeMode:")) throw e;
+    }
   }
   return abs;
 }
@@ -258,7 +306,7 @@ export function workerToolset(cfg?: SwarmConfig): Record<string, ToolDef> {
     run: async (args, ctx) => {
       const block = ctx.guardWrite?.(String(args.path));
       if (block) return block;
-      const abs = resolveWrite(String(args.path), ctx);
+      const abs = await resolveWrite(String(args.path), ctx);
       const content = String(args.content ?? "");
       if (content.length > 5_000_000) throw new Error("content too large (>5MB)");
       await writeFileVia(ctx, abs, content);
@@ -299,7 +347,7 @@ export function workerToolset(cfg?: SwarmConfig): Record<string, ToolDef> {
     run: async (args, ctx) => {
       const block = ctx.guardWrite?.(String(args.path));
       if (block) return block;
-      const abs = resolveWrite(String(args.path), ctx);
+      const abs = await resolveWrite(String(args.path), ctx);
       const raw = await readFileVia(ctx, abs);
       const edits =
         Array.isArray(args.edits) && args.edits.length
@@ -929,7 +977,7 @@ export function workerToolset(cfg?: SwarmConfig): Record<string, ToolDef> {
           let rel = `crawl/${host}/${slug}.md`;
           for (let n = 2; used.has(rel); n++) rel = `crawl/${host}/${slug}-${n}.md`;
           used.add(rel);
-          const abs = resolveWrite(rel, ctx);
+          const abs = await resolveWrite(rel, ctx);
           const header = `# ${page.title || page.url || "untitled"}\n\nSource: ${page.url || url}\n\n`;
           await writeFileVia(ctx, abs, header + page.markdown);
           if (lines.length < 50) {

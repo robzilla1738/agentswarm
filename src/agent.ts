@@ -222,7 +222,7 @@ function redact(args: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
-export function estimateMessages(messages: ChatMsg[]): number {
+export function estimateMessages(messages: ChatMsg[], tools?: ToolSchema[]): number {
   let chars = 0;
   for (const m of messages) {
     chars += m.content?.length ?? 0;
@@ -231,15 +231,105 @@ export function estimateMessages(messages: ChatMsg[]): number {
       for (const c of m.tool_calls) chars += c.function.arguments.length + 40;
     }
   }
+  // Tool schemas are part of the prompt but not in the messages array —
+  // a conductor with 6 tools carries ~1-3K chars of schema JSON that the
+  // old estimate missed, underestimating context by ~300-850 tokens.
+  if (tools?.length) {
+    for (const t of tools) {
+      chars += (t.name?.length ?? 0) + (t.description?.length ?? 0);
+      chars += JSON.stringify(t.parameters ?? {}).length;
+    }
+  }
   return Math.ceil(chars / 3.5) + messages.length * 6;
 }
+
+/**
+ * Enforce conversation well-formedness after history trimming or context
+ * compaction: every tool result must reference a surviving assistant tool_calls
+ * entry, and every assistant tool_calls entry must have at least one surviving
+ * tool result.
+ *
+ * Trimming and compaction remove messages from the middle of a conversation.
+ * This can leave:
+ *  - **Orphaned tool results**: a tool message whose `tool_call_id` matches an
+ *    assistant that was trimmed away. APIs reject these (unknown tool_call_id).
+ *  - **Orphaned tool_calls**: an assistant with `tool_calls` whose tool results
+ *    were all trimmed away. APIs reject these (tool_call without a response).
+ *
+ * This function removes orphaned tool results and strips orphaned tool_calls
+ * from assistant messages (preserving any text content, or adding a note when
+ * the assistant was tool-call-only). Partial orphans — where an assistant made
+ * multiple tool calls but only some results survived — are handled by keeping
+ * only the calls that have results (the API requires a result for every call).
+ *
+ * Called as the single post-condition enforcer after every trim/compact site,
+ * replacing the scattered ad-hoc while-loops that previously tried (correctly
+ * but fragily) to prevent orphans at each site.
+ */
+export function pruneOrphanedToolMessages(messages: ChatMsg[]): ChatMsg[] {
+  if (messages.length <= 1) return messages;
+
+  // Pass 1: collect every tool_call id that survives in an assistant message.
+  const survivingCallIds = new Set<string>();
+  for (const m of messages) {
+    if (m.role === "assistant" && m.tool_calls) {
+      for (const c of m.tool_calls) survivingCallIds.add(c.id);
+    }
+  }
+
+  // Pass 2: drop tool results whose call id didn't survive (their assistant
+  // was trimmed away).
+  const filtered: ChatMsg[] = [];
+  for (const m of messages) {
+    if (m.role === "tool") {
+      if (m.tool_call_id && survivingCallIds.has(m.tool_call_id)) {
+        filtered.push(m);
+      }
+      // else: orphaned tool result — silently dropped
+    } else {
+      filtered.push(m);
+    }
+  }
+
+  // Pass 3: for each assistant with tool_calls, check which calls have results
+  // in the filtered array. Strip calls with no results (orphaned tool_calls).
+  const callIdsWithResults = new Set<string>();
+  for (const m of filtered) {
+    if (m.role === "tool" && m.tool_call_id) callIdsWithResults.add(m.tool_call_id);
+  }
+  const result: ChatMsg[] = [];
+  for (const m of filtered) {
+    if (m.role === "assistant" && m.tool_calls?.length) {
+      const survivingCalls = m.tool_calls.filter((c) => callIdsWithResults.has(c.id));
+      if (survivingCalls.length === 0) {
+        // All tool calls orphaned — strip tool_calls entirely. Keep any text
+        // content; if the message was tool-call-only, inject a note so the
+        // conversation flow isn't broken (an empty assistant turn is valid but
+        // uninformative). reasoning_content is DeepSeek-specific to tool-call
+        // turns and must not survive without its tool_calls.
+        const content = m.content?.trim()
+          ? m.content
+          : "(tool calls from this turn were dropped during context trimming)";
+        result.push({ ...m, content, tool_calls: undefined, reasoning_content: undefined });
+        continue;
+      }
+      if (survivingCalls.length < m.tool_calls.length) {
+        // Partial orphan: keep only the calls that have results. The API
+        // requires a tool result for every tool_call in the message.
+        result.push({ ...m, tool_calls: survivingCalls });
+        continue;
+      }
+    }
+    result.push(m);
+  }
+  return result;
+}
+
 
 async function compact(p: AgentParams, messages: ChatMsg[]): Promise<ChatMsg[]> {
   const KEEP_TAIL = 8;
   if (messages.length <= 2 + KEEP_TAIL + 2) return messages;
-  let cut = messages.length - KEEP_TAIL;
-  // Never start the tail on a tool result whose assistant turn was dropped.
-  while (cut > 2 && messages[cut].role === "tool") cut--;
+  const cut = messages.length - KEEP_TAIL;
   if (cut <= 2) return messages;
   const middle = messages.slice(2, cut);
   const serialized = middle
@@ -266,7 +356,7 @@ async function compact(p: AgentParams, messages: ChatMsg[]): Promise<ChatMsg[]> 
     // Compaction is best-effort; fall back to hard truncation.
     summary = "(compaction failed: " + errMsg(e) + ") Earlier steps were dropped.";
   }
-  return [
+  return pruneOrphanedToolMessages([
     messages[0],
     messages[1],
     {
@@ -274,5 +364,5 @@ async function compact(p: AgentParams, messages: ChatMsg[]): Promise<ChatMsg[]> 
       content: `[Context was compacted to save space. Faithful summary of your earlier work:]\n${summary}\n[Continue from here. The most recent steps follow.]`,
     },
     ...messages.slice(cut),
-  ];
+  ]);
 }

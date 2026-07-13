@@ -26,8 +26,22 @@ export interface SearchHit {
   passages?: string[];
 }
 
-const UA =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 agentswarm/0.1";
+/**
+ * Rotating user agents: a single static UA lets search engines fingerprint and
+ * rate-limit sustained scraping. Rotate among realistic browser UAs (Chrome,
+ * Firefox, Safari) to distribute requests. Selected per-call via a counter
+ * (deterministic, no Math.random in the hot path).
+ */
+const USER_AGENTS = [
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Gecko/20100101 Firefox/127.0",
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Edg/126.0.2539.0",
+];
+let uaCounter = 0;
+function UA(): string {
+  return USER_AGENTS[uaCounter++ % USER_AGENTS.length];
+}
 
 /** How many of the merged pool get fetched for passage extraction in deep mode. */
 const DEEP_FETCH = 25;
@@ -174,7 +188,7 @@ async function fetchReadable(url: string, signal?: AbortSignal): Promise<string>
     for (const branch of ["main", "master"]) {
       try {
         const res = await fetch(`https://raw.githubusercontent.com/${gh[1]}/${gh[2]}/${branch}/README.md`, {
-          headers: { "user-agent": UA },
+          headers: { "user-agent": UA() },
           signal: mergeSignal(20_000, signal),
         });
         if (res.ok) return clip(await res.text());
@@ -184,7 +198,7 @@ async function fetchReadable(url: string, signal?: AbortSignal): Promise<string>
     }
   }
   const res = await fetch(url, {
-    headers: { "user-agent": UA, accept: "text/html,application/pdf,text/*;q=0.9,*/*;q=0.5" },
+    headers: { "user-agent": UA(), accept: "text/html,application/pdf,text/*;q=0.9,*/*;q=0.5" },
     signal: mergeSignal(20_000, signal),
     redirect: "follow",
   });
@@ -398,7 +412,7 @@ export async function ddgSearch(
   for (const ep of DDG_ENDPOINTS) {
     try {
       const res = await engineFetch("duckduckgo", ep.url + encodeURIComponent(query) + df, {
-        headers: { "user-agent": UA },
+        headers: { "user-agent": UA() },
       }, signal);
       if (!res.ok) throw new Error(`search failed: HTTP ${res.status}`);
       reachedAny = true;
@@ -449,7 +463,7 @@ export async function bingSearch(
   const ez = freshness ? BING_FRESHNESS[freshness] : undefined;
   const filter = ez ? `&filters=${encodeURIComponent(`ex1:"${ez}"`)}` : "";
   const res = await engineFetch("bing", `https://www.bing.com/search?q=${encodeURIComponent(query)}${filter}`, {
-    headers: { "user-agent": UA, "accept-language": "en-US,en;q=0.9" },
+    headers: { "user-agent": UA(), "accept-language": "en-US,en;q=0.9" },
   }, signal);
   if (!res.ok) throw new Error(`bing search ${res.status}`);
   return parseBingHtml(await res.text(), count);
@@ -460,7 +474,7 @@ export async function bingSearch(
 /** arXiv's Atom API — preprints with abstracts, no key needed. */
 export async function arxivSearch(query: string, count: number, signal?: AbortSignal): Promise<Candidate[]> {
   const url = `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(query)}&max_results=${Math.min(count, 20)}`;
-  const res = await engineFetch("arxiv", url, { headers: { "user-agent": UA } }, signal);
+  const res = await engineFetch("arxiv", url, { headers: { "user-agent": UA() } }, signal);
   if (!res.ok) throw new Error(`arxiv search ${res.status}`);
   const xml = await res.text();
   const out: Candidate[] = [];
@@ -484,7 +498,7 @@ export async function arxivSearch(query: string, count: number, signal?: AbortSi
 export async function semanticScholarSearch(query: string, count: number, signal?: AbortSignal): Promise<Candidate[]> {
   const n = Math.min(count, 20);
   const url = `https://api.semanticscholar.org/graph/v1/paper/search?query=${encodeURIComponent(query)}&fields=title,abstract,year,citationCount,url,externalIds&limit=${n}`;
-  const res = await engineFetch("semanticscholar", url, { headers: { "user-agent": UA } }, signal);
+  const res = await engineFetch("semanticscholar", url, { headers: { "user-agent": UA() } }, signal);
   if (!res.ok) throw new Error(`semantic scholar search ${res.status}`);
   const data: any = await res.json();
   const out: Candidate[] = [];
@@ -525,7 +539,7 @@ export async function pubmedSearch(query: string, count: number, signal?: AbortS
   const es = await engineFetch(
     "pubmed",
     `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term=${encodeURIComponent(query)}&retmax=${n}&retmode=json&sort=relevance`,
-    { headers: { "user-agent": UA } },
+    { headers: { "user-agent": UA() } },
     signal
   );
   if (!es.ok) throw new Error(`pubmed esearch ${es.status}`);
@@ -534,7 +548,7 @@ export async function pubmedSearch(query: string, count: number, signal?: AbortS
   const sum = await engineFetch(
     "pubmed",
     `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id=${ids.join(",")}&retmode=json`,
-    { headers: { "user-agent": UA } },
+    { headers: { "user-agent": UA() } },
     signal
   );
   if (!sum.ok) throw new Error(`pubmed esummary ${sum.status}`);
@@ -573,7 +587,7 @@ export async function gdeltArticleSearch(
   const timespan = spans[freshness ?? "month"];
   const q = `${query} sourcelang:english`;
   const url = `https://api.gdeltproject.org/api/v2/doc/doc?query=${encodeURIComponent(q)}&mode=artlist&maxrecords=${Math.min(count, 25)}&timespan=${timespan}&format=json&sort=hybridrel`;
-  const res = await engineFetch("gdelt-doc", url, { headers: { "user-agent": UA } }, signal);
+  const res = await engineFetch("gdelt-doc", url, { headers: { "user-agent": UA() } }, signal);
   if (!res.ok) throw new Error(`gdelt article search ${res.status}`);
   // GDELT reports query errors as 200 + plain text — a JSON parse miss is "no results".
   const data: any = await res.json().catch(() => null);
@@ -599,7 +613,7 @@ export async function gdeltArticleSearch(
 /** Crossref's works API — journal/conference metadata with DOIs, no key needed. */
 export async function crossrefSearch(query: string, count: number, signal?: AbortSignal): Promise<Candidate[]> {
   const url = `https://api.crossref.org/works?query=${encodeURIComponent(query)}&rows=${Math.min(count, 20)}&select=title,DOI,abstract,issued,container-title`;
-  const res = await engineFetch("crossref", url, { headers: { "user-agent": UA } }, signal);
+  const res = await engineFetch("crossref", url, { headers: { "user-agent": UA() } }, signal);
   if (!res.ok) throw new Error(`crossref search ${res.status}`);
   const data: any = await res.json();
   const out: Candidate[] = [];
@@ -689,7 +703,7 @@ export async function fetchUrl(
     }
   }
   const res = await fetch(url, {
-    headers: { "user-agent": UA, accept: "text/html,application/json,application/pdf,text/*;q=0.9,*/*;q=0.5" },
+    headers: { "user-agent": UA(), accept: "text/html,application/json,application/pdf,text/*;q=0.9,*/*;q=0.5" },
     signal: signal ?? AbortSignal.timeout(25000),
     redirect: "follow",
   });
@@ -710,6 +724,22 @@ export async function fetchUrl(
     throw new Error(
       `HTTP ${res.status} ${res.statusText} — page is not usable as a source (paywall/login/blocked?). ` +
         `Try web_search for an alternative source.${body ? ` Server said: ${oneLine(htmlToText(body), 200)}` : ""}`
+    );
+  }
+  // Content-Type guard: refuse clearly binary responses that would produce
+  // gibberish text and waste memory (images, video, audio, fonts, archives).
+  if (!raw && /^(image|video|audio|font|application\/octet-stream|application\/zip|application\/x-tar|application\/x-gzip)/i.test(ctype)) {
+    throw new Error(
+      `Content-Type is ${ctype || "unknown"} \u2014 this is a binary file, not text. ` +
+        `Use web_search to find a text/HTML source, or download the file directly with shell.`
+    );
+  }
+  // Content-Length guard: refuse responses that would consume excessive memory.
+  const contentLength = Number(res.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > 50_000_000) {
+    throw new Error(
+      `Response is ${Math.round(contentLength / 1e6)}MB \u2014 too large to fetch (50MB cap). ` +
+        `Download the file directly with shell, or use web_search for a smaller source.`
     );
   }
   const buf = Buffer.from(await res.arrayBuffer());
@@ -739,7 +769,7 @@ export async function fetchUrl(
  */
 async function waybackFetch(url: string, maxChars: number, signal?: AbortSignal): Promise<string | null> {
   const avail = await fetch(`https://archive.org/wayback/available?url=${encodeURIComponent(url)}`, {
-    headers: { "user-agent": UA },
+    headers: { "user-agent": UA() },
     signal: mergeSignal(15_000, signal),
   });
   if (!avail.ok) return null;
@@ -747,7 +777,7 @@ async function waybackFetch(url: string, maxChars: number, signal?: AbortSignal)
   const closest = data?.archived_snapshots?.closest;
   if (!closest?.available || typeof closest.url !== "string") return null;
   const snap = await fetch(closest.url.replace(/^http:/, "https:"), {
-    headers: { "user-agent": UA, accept: "text/html,text/*;q=0.9,*/*;q=0.5" },
+    headers: { "user-agent": UA(), accept: "text/html,text/*;q=0.9,*/*;q=0.5" },
     signal: mergeSignal(25_000, signal),
     redirect: "follow",
   });

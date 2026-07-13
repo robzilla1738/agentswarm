@@ -253,6 +253,21 @@ export class HeadlessBrowser {
     await this.waitForLoad(timeoutMs);
   }
 
+  /** Set the viewport size (for multi-viewport screenshots). */
+  async setViewport(width: number, height: number): Promise<void> {
+    await this.send("Emulation.setDeviceMetricsOverride", {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile: width < 768,
+    });
+  }
+
+  /** Reset viewport to default (clears the override). */
+  async resetViewport(): Promise<void> {
+    await this.send("Emulation.clearDeviceMetricsOverride", {}).catch(() => {});
+  }
+
   /** Poll document.readyState until "complete" (or timeout). */
   async waitForLoad(timeoutMs = 30_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;

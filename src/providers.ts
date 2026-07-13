@@ -45,6 +45,14 @@ export interface ProviderInfo {
    * so a wide swarm must not pile 16 calls onto them. Omitted → no extra cap.
    */
   maxConcurrency?: number;
+  /**
+   * Supports `strict: true` on function tool definitions (OpenAI Structured
+   * Outputs for tool calls). When true, the engine sets strict mode on every
+   * tool definition, guaranteeing the model emits valid JSON matching the
+   * schema — eliminating the class of malformed-args failures the safeArgs
+   * fallback handles.
+   */
+  strictToolCalls?: boolean;
   note?: string;
 }
 
@@ -74,6 +82,7 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     efforts: ["low", "medium", "high"],
     maxTokensParam: "max_completion_tokens",
     vision: true,
+    strictToolCalls: true,
     defaultModel: "gpt-5.1-mini",
     knownModels: ["gpt-5.1", "gpt-5.1-mini", "gpt-4.1", "gpt-4.1-mini"],
   },

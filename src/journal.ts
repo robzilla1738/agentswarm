@@ -1,6 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
-import { SwarmEvent } from "./types";
+import { SwarmEvent, SwarmEventPayloads, SwarmEventType } from "./types";
 
 /**
  * Append-only event journal. events.jsonl is the single source of truth for a
@@ -9,9 +9,11 @@ import { SwarmEvent } from "./types";
  */
 /** What the executor needs from a journal — satisfied by Journal and TeamJournal. */
 export interface JournalLike {
-  append(type: string, payload?: Record<string, unknown>): SwarmEvent;
+  append<T extends SwarmEventType>(type: T, payload?: Record<string, unknown>): SwarmEvent;
   flush(): Promise<void>;
   readonly degraded: boolean;
+  /** Last-gasp synchronous flush for signal handlers. Optional (TeamJournal delegates). */
+  flushSync?(): void;
 }
 
 /**
@@ -25,7 +27,7 @@ export class TeamJournal implements JournalLike {
     private teamId: string
   ) {}
 
-  append(type: string, payload: Record<string, unknown> = {}): SwarmEvent {
+  append<T extends SwarmEventType>(type: T, payload: Record<string, unknown> = {}): SwarmEvent {
     return this.inner.append(type, { teamId: this.teamId, ...payload });
   }
 
@@ -53,10 +55,21 @@ export class Journal {
     this.seq = startSeq ?? lastSeq(runDirPath) + 1;
   }
 
-  append(type: string, payload: Record<string, unknown> = {}): SwarmEvent {
+  private drainScheduled = false;
+  append<T extends SwarmEventType>(type: T, payload: Record<string, unknown> = {}): SwarmEvent {
     const ev: SwarmEvent = { seq: this.seq++, t: Date.now(), type, ...payload };
     this.buf += JSON.stringify(ev) + "\n";
-    this.chain = this.chain.then(() => this.drain());
+    // Microtask debounce: coalesce all appends in the same synchronous burst
+    // into a single drain, instead of chaining one drain per append (O(n)
+    // promise callbacks for a 100-event wave settle). The first append in the
+    // burst schedules the drain; subsequent appends just add to the buffer.
+    if (!this.drainScheduled) {
+      this.drainScheduled = true;
+      this.chain = this.chain.then(() => {
+        this.drainScheduled = false;
+        return this.drain();
+      });
+    }
     try {
       this.onEvent?.(ev);
     } catch {
@@ -76,6 +89,13 @@ export class Journal {
     try {
       await fs.promises.appendFile(this.file, chunk, "utf8");
       this.failures = 0;
+      // Auto-recover: a transient disk issue (full disk freed, permissions fixed)
+      // should not permanently stop the run. Clearing degraded lets the main loop
+      // continue instead of winding down on a stale failure flag.
+      if (this.degraded) {
+        this.degraded = false;
+        process.stderr.write("agentswarm: journal writes recovered — run state is durable again\n");
+      }
     } catch (e) {
       // Keep the unwritten events buffered so the next append/flush retries
       // them in order; after repeated failures, stop pretending it's fine.
